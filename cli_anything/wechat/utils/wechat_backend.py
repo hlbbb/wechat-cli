@@ -74,6 +74,10 @@ class BackgroundUnavailable(BackendError):
     code = "background_unavailable"
     exit_code = 1
 
+    def __init__(self, message: str, *, hint: str | None = None) -> None:
+        super().__init__(message)
+        self.hint = hint
+
 
 class WindowNotReadable(BackendError):
     """WeChat exists but is minimized or parked far off-screen."""
@@ -370,10 +374,118 @@ def window_state(hwnd: int) -> dict[str, Any]:
     }
 
 
+def _restore_user_foreground(module: Any, previous_hwnd: int | None, hwnd: int) -> bool:
+    """Give keyboard focus back to the window that had it before WeChat work."""
+    previous = int(previous_hwnd or 0)
+    wechat = int(hwnd)
+    if previous == wechat:
+        return True
+    try:
+        current = int(module.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return False
+    if current != wechat:
+        # The user already moved to another window; never steal focus back.
+        return True
+    if not previous:
+        return False
+    try:
+        return _force_foreground(module, previous, previous_hwnd=previous)
+    except Exception:
+        return False
+
+
+def _restore_foreground_if_wechat(
+    module: Any,
+    previous_hwnd: int | None,
+    main_hwnd: int,
+) -> bool:
+    """Restore focus only while the foreground still belongs to WeChat."""
+    previous = int(previous_hwnd or 0)
+    main = int(main_hwnd)
+    try:
+        current = int(module.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return False
+    if current == previous:
+        return True
+    if not current:
+        return True
+    try:
+        main_pid = module.wintypes.DWORD()
+        module.user32.GetWindowThreadProcessId(
+            main, module.ctypes.byref(main_pid)
+        )
+        current_pid = module.wintypes.DWORD()
+        module.user32.GetWindowThreadProcessId(
+            current, module.ctypes.byref(current_pid)
+        )
+    except Exception:
+        return False
+    if int(current_pid.value) != int(main_pid.value):
+        # The user switched to another process; never steal focus back.
+        return True
+    if not previous:
+        return False
+    try:
+        return _force_foreground(module, previous, previous_hwnd=previous)
+    except Exception:
+        return False
+
+
+def _force_foreground(module: Any, hwnd: int, *, previous_hwnd: int | None = None) -> bool:
+    """Force a window foreground via AttachThreadInput, without moving the mouse."""
+    target = int(hwnd or 0)
+    if not target:
+        return False
+    current = int(module.user32.GetForegroundWindow() or 0)
+    current_thread = (
+        int(module.user32.GetWindowThreadProcessId(current, None)) if current else 0
+    )
+    target_thread = int(module.user32.GetWindowThreadProcessId(target, None))
+    my_thread = int(module.kernel32.GetCurrentThreadId())
+    attached: list[int] = []
+    original_foreground = current
+    try:
+        for tid in (current_thread, target_thread):
+            if tid and tid != my_thread and tid not in attached:
+                if module.user32.AttachThreadInput(my_thread, tid, True):
+                    attached.append(tid)
+        module.user32.SetWindowPos(
+            target, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040
+        )
+        module.user32.BringWindowToTop(target)
+        module.user32.SetForegroundWindow(target)
+        time.sleep(0.1)
+    finally:
+        for tid in attached:
+            try:
+                module.user32.AttachThreadInput(my_thread, tid, False)
+            except Exception:
+                pass
+    final_foreground = int(module.user32.GetForegroundWindow() or 0)
+    if final_foreground == target:
+        return True
+    if previous_hwnd:
+        restore = getattr(module, "restore_user_foreground", None)
+        if callable(restore):
+            try:
+                return bool(restore(int(previous_hwnd), target))
+            except Exception:
+                pass
+    return False
+
+
+def restore_foreground_if_wechat(previous_hwnd: int | None, main_hwnd: int) -> bool:
+    """Public focus guard for core adapters after asynchronous verification."""
+    return _restore_foreground_if_wechat(bot(), previous_hwnd, main_hwnd)
+
+
 def restore_window(hwnd: int | None = None) -> dict[str, Any]:
     """Bring a minimized/off-screen WeChat window back to a usable size."""
     module = bot()
     hwnd = hwnd or require_window()
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
     before = window_state(hwnd)
     if before["offscreen"] or not before["readable"]:
         module.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -391,7 +503,14 @@ def restore_window(hwnd: int | None = None) -> dict[str, Any]:
         module.user32.SetWindowPos(hwnd, 0, left, top, width, height, 0x0040 | 0x0010)
         time.sleep(0.25)
     after = window_state(hwnd)
-    return {"before": before, "after": after, "restored": after["readable"] and not before["readable"]}
+    foreground_restored = _restore_user_foreground(module, foreground_before, hwnd)
+    return {
+        "before": before,
+        "after": after,
+        "restored": after["readable"] and (before["offscreen"] or not before["readable"]),
+        "foreground_before": foreground_before,
+        "foreground_restored": foreground_restored,
+    }
 
 
 def _saved_onscreen_rect() -> list[int] | None:
@@ -464,6 +583,7 @@ def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
     """
     module = bot()
     hwnd = hwnd or require_window()
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
     before = window_state(hwnd)
     if before["left"] > -1000 and before["top"] > -1000:
         try:
@@ -476,7 +596,7 @@ def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
         except OSError:
             pass
     if before["minimized"]:
-        module.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        module.user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
         time.sleep(0.2)
     width = max(1100, int(before["width"]))
     height = max(750, int(before["height"]))
@@ -491,7 +611,14 @@ def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
     )
     time.sleep(0.3)
     after = window_state(hwnd)
-    return {"before": before, "after": after, "parked": after["left"] <= -1000}
+    foreground_restored = _restore_user_foreground(module, foreground_before, hwnd)
+    return {
+        "before": before,
+        "after": after,
+        "parked": after["left"] <= -1000,
+        "foreground_before": foreground_before,
+        "foreground_restored": foreground_restored,
+    }
 
 
 def bring_onscreen(
@@ -540,10 +667,31 @@ def capture(hwnd: int | None = None) -> tuple[Any, WindowInfo]:
             f"({state['width']}x{state['height']} at {state['left']},{state['top']}). "
             "Run `cli-anything-wechat app restore` (or restore WeChat manually) first."
         )
-    img, rect, scale = module.grab_wechat_window(hwnd)
+    img = None
+    rect = None
+    scale = 1.0
+    blank = False
+    for attempt in range(3):
+        img, rect, scale = module.grab_wechat_window(hwnd)
+        width, height = getattr(img, "size", (0, 0)) if img is not None else (0, 0)
+        blank = bool(img is not None and _image_is_blank(img))
+        if int(width) > 0 and int(height) > 0 and not blank:
+            break
+        if attempt < 2:
+            time.sleep(0.1)
     if img is None:
-        raise WeChatNotFound("WeChat window could not be captured (PrintWindow returned no image).")
+        raise WeChatNotFound(
+            "WeChat window could not be captured (PrintWindow returned no image after 3 attempts)."
+        )
     width, height = img.size
+    if int(width) <= 0 or int(height) <= 0:
+        raise WeChatNotFound(
+            "WeChat window could not be captured (PrintWindow returned an empty image after 3 attempts)."
+        )
+    if blank:
+        raise WeChatNotFound(
+            "WeChat window could not be captured (PrintWindow returned an all-black image after 3 attempts)."
+        )
     info = WindowInfo(
         hwnd=int(hwnd),
         version=_window_version(hwnd),
@@ -554,6 +702,14 @@ def capture(hwnd: int | None = None) -> tuple[Any, WindowInfo]:
         dpi_scale=float(scale or 1.0),
     )
     return img, info
+
+
+def _image_is_blank(img: Any) -> bool:
+    """Treat a nearly all-black capture as a failed PrintWindow."""
+    try:
+        return int(img.convert("L").getextrema()[1]) <= 10
+    except Exception:
+        return False
 
 
 def _window_version(hwnd: int) -> int:
@@ -930,12 +1086,9 @@ def _find_contact_y(entries: list[dict[str, Any]], target: str) -> float | None:
     return None
 
 
-def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Switch the active chat to ``target`` with strict verification."""
+def _open_contact_via_ocr(hwnd: int, target: str) -> dict[str, Any]:
+    """Fallback contact switch through the visible OCR sidebar."""
     module = bot()
-    cfg = cfg if cfg is not None else load_config()
-    assert_openable(target, cfg)
-    hwnd = require_window()
     img, _info = capture(hwnd)
     layout = layout_of(img)
     rois = rois_of(layout)
@@ -943,7 +1096,12 @@ def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str,
     if title and is_group_strict(title):
         raise TargetMismatch(f"Active chat '{title}' is a group; refusing to switch.")
     if verify_target(title, target):
-        return {"switched": False, "already_active": True, "active_title": title}
+        return {
+            "switched": False,
+            "already_active": True,
+            "active_title": title,
+            "via": "ocr",
+        }
     entries = sidebar_entries(img, layout, rois)
     y = _find_contact_y(entries, target)
     if y is None:
@@ -960,7 +1118,39 @@ def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str,
         raise TargetMismatch(
             f"After switching, the active chat is '{title2 or 'unknown'}', not '{target}'."
         )
-    return {"switched": True, "already_active": False, "active_title": title2}
+    return {
+        "switched": True,
+        "already_active": False,
+        "active_title": title2,
+        "via": "ocr",
+    }
+
+
+def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Switch the active chat to ``target``, preferring UIA search."""
+    cfg = cfg if cfg is not None else load_config()
+    assert_openable(target, cfg)
+    hwnd = require_window()
+
+    try:
+        _auto, edit = _uia_input_control(hwnd)
+    except BackgroundUnavailable:
+        return _open_contact_via_ocr(hwnd, target)
+
+    title = str(edit.Name or "").strip()
+    if title and is_group_strict(title):
+        raise TargetMismatch(f"Active chat '{title}' is a group; refusing to switch.")
+    if verify_target(title, target):
+        return {
+            "switched": False,
+            "already_active": True,
+            "active_title": title,
+            "via": "uia",
+        }
+    try:
+        return _open_contact_via_search(hwnd, target, cfg)
+    except BackgroundUnavailable:
+        return _open_contact_via_ocr(hwnd, target)
 
 
 def _restore_clipboard(previous: str | None) -> None:
@@ -1122,6 +1312,227 @@ def _uia_input_client_point(hwnd: int, edit: Any) -> tuple[int, int]:
     return int(point.x), int(point.y)
 
 
+_SEARCH_WINDOW_TITLES = {"Weixin", "微信"}
+
+
+def _find_search_window(main_hwnd: int, timeout: float = 2.0) -> int | None:
+    """Find the transient WeChat search popup by pid, title, and size."""
+    module = bot()
+    pid = module.wintypes.DWORD()
+    module.user32.GetWindowThreadProcessId(main_hwnd, module.ctypes.byref(pid))
+    main_pid = int(pid.value)
+    if not main_pid:
+        return None
+    deadline = time.time() + max(0.1, timeout)
+    while time.time() < deadline:
+        candidates: list[tuple[int, int]] = []
+
+        def enum_proc(hwnd: int, _lparam: int) -> bool:
+            try:
+                if int(hwnd) == int(main_hwnd):
+                    return True
+                if not module.user32.IsWindowVisible(hwnd):
+                    return True
+                child_pid = module.wintypes.DWORD()
+                module.user32.GetWindowThreadProcessId(
+                    hwnd, module.ctypes.byref(child_pid)
+                )
+                if int(child_pid.value) != main_pid:
+                    return True
+                title_buf = module.ctypes.create_unicode_buffer(256)
+                module.user32.GetWindowTextW(hwnd, title_buf, 256)
+                if title_buf.value.strip() not in _SEARCH_WINDOW_TITLES:
+                    return True
+                rect = module.wintypes.RECT()
+                module.user32.GetWindowRect(hwnd, module.ctypes.byref(rect))
+                width = int(rect.right - rect.left)
+                height = int(rect.bottom - rect.top)
+                if 200 <= width <= 900 and 100 <= height <= 600:
+                    candidates.append((width * height, int(hwnd)))
+            except Exception:
+                pass
+            return True
+
+        try:
+            callback = module.WNDENUMPROC(enum_proc)
+            module.user32.EnumWindows(callback, 0)
+        except Exception:
+            return None
+        if candidates:
+            return max(candidates, key=lambda item: item[0])[1]
+        time.sleep(0.05)
+    return None
+
+
+def _close_search_window(module: Any, popup_hwnd: int, main_hwnd: int) -> None:
+    """Close only the transient search popup, never the main window."""
+    if not popup_hwnd or int(popup_hwnd) == int(main_hwnd):
+        return
+    try:
+        if not module.user32.IsWindow(popup_hwnd):
+            return
+        module.user32.PostMessageW(popup_hwnd, 0x0100, 0x1B, 0x00010001)
+        module.user32.PostMessageW(popup_hwnd, 0x0101, 0x1B, 0xC0010001)
+        time.sleep(0.1)
+        if module.user32.IsWindow(popup_hwnd):
+            module.user32.PostMessageW(popup_hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.05)
+    except Exception:
+        pass
+
+
+def _uia_descendants(control: Any, max_depth: int = 3) -> list[Any]:
+    rows: list[Any] = []
+
+    def walk(node: Any, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            children = node.GetChildren() or []
+        except Exception:
+            return
+        for child in children:
+            rows.append(child)
+            walk(child, depth + 1)
+
+    walk(control, 0)
+    return rows
+
+
+def _wait_for_chat_title(hwnd: int, target: str, timeout: float = 3.0) -> str:
+    deadline = time.time() + max(0.1, timeout)
+    last_title = ""
+    while time.time() < deadline:
+        try:
+            _auto, edit = _uia_input_control(hwnd)
+            last_title = str(edit.Name or "").strip()
+            if verify_target(last_title, target):
+                return last_title
+        except BackgroundUnavailable:
+            pass
+        time.sleep(0.1)
+    return ""
+
+
+def _open_contact_via_search(
+    main_hwnd: int,
+    target: str,
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Open a contact through WeChat's UIA search without focus changes."""
+    module = bot()
+    assert_openable(target, cfg)
+    try:
+        import uiautomation as auto
+    except Exception as exc:
+        raise BackgroundUnavailable(
+            "uiautomation is not installed; UIA search is unavailable."
+        ) from exc
+
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
+    foreground_restored = False
+    result: dict[str, Any] | None = None
+    popup_hwnd: int | None = None
+    try:
+        try:
+            window = auto.ControlFromHandle(main_hwnd)
+            search_button = auto.ButtonControl(searchFromControl=window, Name="搜索")
+            if not search_button.Exists(0, 0):
+                raise BackgroundUnavailable(
+                    "WeChat search button was not found by UIA."
+                )
+            click_x, click_y = _uia_input_client_point(main_hwnd, search_button)
+            module.post_click_client_point(main_hwnd, click_x, click_y)
+        except BackgroundUnavailable:
+            raise
+        except Exception as exc:
+            raise BackgroundUnavailable(
+                f"UIA search could not be opened: {exc}"
+            ) from exc
+
+        popup_hwnd = _find_search_window(main_hwnd, timeout=2.0)
+        if not popup_hwnd:
+            raise BackgroundUnavailable("WeChat search window did not appear.")
+
+        try:
+            popup = auto.ControlFromHandle(popup_hwnd)
+            search_edit = auto.EditControl(searchFromControl=popup, Name="搜索")
+            if not search_edit.Exists(0, 0):
+                raise BackgroundUnavailable(
+                    "WeChat search edit was not found by UIA."
+                )
+            value_pattern = search_edit.GetValuePattern()
+            value_pattern.SetValue(target)
+
+            deadline = time.time() + 3.0
+            match = None
+            while time.time() < deadline:
+                try:
+                    search_list = auto.ListControl(
+                        searchFromControl=popup, AutomationId="search_list"
+                    )
+                    if search_list.Exists(0, 0):
+                        for child in _uia_descendants(search_list):
+                            if (
+                                str(getattr(child, "ControlTypeName", ""))
+                                != "ListItemControl"
+                            ):
+                                continue
+                            name = str(getattr(child, "Name", "") or "").strip()
+                            if name == target:
+                                match = child
+                                break
+                    if match is not None:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.1)
+            if match is None:
+                raise TargetMismatch(
+                    f"Contact '{target}' was not found in WeChat search results."
+                )
+
+            item_x, item_y = _uia_input_client_point(popup_hwnd, match)
+            module.post_click_client_point(popup_hwnd, item_x, item_y)
+            title = _wait_for_chat_title(main_hwnd, target, timeout=3.0)
+            if not title:
+                raise TargetMismatch(
+                    "After opening the search result, chat_input_field is not "
+                    f"'{target}'."
+                )
+            if is_group_strict(title):
+                raise TargetMismatch(
+                    f"Active chat '{title}' is a group; refusing to proceed."
+                )
+            result = {
+                "switched": True,
+                "already_active": False,
+                "active_title": title,
+                "via": "uia_search",
+            }
+        except TargetMismatch:
+            raise
+        except BackgroundUnavailable:
+            raise
+        except Exception as exc:
+            raise BackgroundUnavailable(f"UIA search failed: {exc}") from exc
+    finally:
+        if popup_hwnd:
+            _close_search_window(module, popup_hwnd, main_hwnd)
+        try:
+            foreground_restored = _restore_foreground_if_wechat(
+                module, foreground_before, main_hwnd
+            )
+        except Exception:
+            foreground_restored = False
+    assert result is not None
+    return {
+        **result,
+        "foreground_before": foreground_before,
+        "foreground_restored": foreground_restored,
+    }
+
+
 def _post_unicode_chars(hwnd: int, text: str) -> None:
     module = bot()
     payload = text.encode("utf-16-le")
@@ -1154,114 +1565,169 @@ def _send_text_background(
     if not message:
         raise SendFailed("Refusing to send an empty message.")
     hwnd = require_window()
-    state = window_state(hwnd)
-    if state["minimized"]:
-        raise BackgroundUnavailable("WeChat is minimized; temporary off-screen will handle it.")
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
+    foreground_after = foreground_before
+    foreground_restored = True
+    result: dict[str, Any] | None = None
     try:
-        _auto, edit = _uia_input_control(hwnd)
-        title = str(edit.Name or "").strip()
-        if not verify_target(title, target):
+        state = window_state(hwnd)
+        if state["minimized"]:
             raise BackgroundUnavailable(
-                f"Active chat is '{title or 'unknown'}', not '{target}'."
+                "WeChat is minimized; background text sending cannot capture it.",
+                hint="Run `cli-anything-wechat app restore` first, or pass --offscreen explicitly.",
             )
-    except BackgroundUnavailable:
-        # Switch chats through the OCR/PostMessage path first. It does not
-        # activate the window, so target preparation stays off-screen.
-        open_contact(target, cfg=cfg)
-        time.sleep(0.35)
-        _auto, edit = _uia_input_control(hwnd)
-        title = str(edit.Name or "").strip()
-        if not verify_target(title, target):
-            raise BackgroundUnavailable(
-                f"Active chat is '{title or 'unknown'}', not '{target}'."
-            )
-    value_pattern = edit.GetValuePattern()
-    current = str(value_pattern.Value or "")
-    if current.strip():
-        raise SendFailed(
-            "The WeChat input box already contains text; refusing to append. "
-            f"Detected: {current[:120]}"
-        )
-    if dry_run:
-        return {
-            "dry_run": True,
-            "would_send": message,
-            "active_title": title,
-            "background": True,
-        }
 
-    click_x, click_y = _uia_input_client_point(hwnd, edit)
-    module.post_click_client_point(hwnd, click_x, click_y)
-    time.sleep(0.15)
-    _post_unicode_chars(hwnd, message)
-    time.sleep(0.35)
-    after_chars = str(value_pattern.Value or "")
-    if after_chars.strip() != message:
-        raise SendFailed(
-            "Background text injection did not match the intended message. "
-            f"Input now contains: {after_chars[:120]}"
-        )
-    started_at = int(time.time())
-    _post_enter(hwnd)
-    time.sleep(0.8)
-    if str(value_pattern.Value or "").strip():
-        raise SendFailed(
-            "PostMessage Enter did not send the message; the input still contains text. "
-            "Check the chat manually."
-        )
+        _auto, edit = _uia_input_control(hwnd)
+        title = str(edit.Name or "").strip()
+        if not verify_target(title, target):
+            # Only a real title mismatch is safe to repair by switching chats.
+            # UIA lookup failures above must not touch WeChat.
+            open_contact(target, cfg=cfg)
+            time.sleep(0.35)
+            _auto, edit = _uia_input_control(hwnd)
+            title = str(edit.Name or "").strip()
+            if not verify_target(title, target):
+                raise BackgroundUnavailable(
+                    f"Active chat is '{title or 'unknown'}', not '{target}'."
+                )
+
+        value_pattern = edit.GetValuePattern()
+        current = str(value_pattern.Value or "")
+        if current.strip():
+            raise SendFailed(
+                "The WeChat input box already contains text; refusing to append. "
+                f"Detected: {current[:120]}"
+            )
+
+        if dry_run:
+            result = {
+                "dry_run": True,
+                "would_send": message,
+                "active_title": title,
+                "background": True,
+                "hwnd": hwnd,
+            }
+        else:
+            click_x, click_y = _uia_input_client_point(hwnd, edit)
+            module.post_click_client_point(hwnd, click_x, click_y)
+            time.sleep(0.15)
+            _post_unicode_chars(hwnd, message)
+            time.sleep(0.35)
+            after_chars = str(value_pattern.Value or "")
+            if after_chars.strip() != message:
+                raise SendFailed(
+                    "Background text injection did not match the intended message. "
+                    f"Input now contains: {after_chars[:120]}"
+                )
+            started_at = int(time.time())
+            _post_enter(hwnd)
+            time.sleep(0.8)
+            if str(value_pattern.Value or "").strip():
+                raise SendFailed(
+                    "PostMessage Enter did not send the message; the input still contains text. "
+                    "Check the chat manually."
+                )
+            result = {
+                "sent": True,
+                "verified": None,
+                "verification": "pending_db",
+                "background": True,
+                "retryable": False,
+                "target": target,
+                "active_title": title,
+                "text": message,
+                "started_at": started_at,
+                "hwnd": hwnd,
+            }
+    finally:
+        try:
+            foreground_after = int(module.user32.GetForegroundWindow() or 0)
+            foreground_restored = _restore_foreground_if_wechat(
+                module, foreground_before, hwnd
+            )
+        except Exception:
+            foreground_restored = False
+    assert result is not None
     return {
-        "sent": True,
-        "verified": None,
-        "verification": "pending_db",
-        "background": True,
-        "retryable": False,
-        "target": target,
-        "active_title": title,
-        "text": message,
-        "started_at": started_at,
+        **result,
+        "foreground_before": foreground_before,
+        "foreground_after": foreground_after,
+        "foreground_restored": foreground_restored,
     }
 
 
 @contextmanager
-def temporary_offscreen(hwnd: int | None = None, *, restore: bool = False):
-    """Park WeChat for a send and keep it off-screen unless explicitly restored.
+def temporary_offscreen(hwnd: int | None = None, *, restore: bool = False, reason: str = "send"):
+    """Park WeChat during a write and restore the user's original window state.
 
-    The CLI's default is to leave the window parked after a send. Bringing it
-    back on-screen after every message is perceived as a popup and blocks the
-    user's desktop, even when it does not take keyboard focus.
+    ``restore`` is kept for backward compatibility but no longer parks the
+    window permanently. A CLI send must not leave WeChat hidden, because the
+    user must still be able to open and use WeChat normally afterwards.
     """
+    module = bot()
     hwnd = hwnd or require_window()
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
     before = window_state(hwnd)
-    restore_minimized = False
-    if before["minimized"]:
-        restore_minimized = True
-    elif not before["offscreen"]:
+    was_offscreen = bool(before["offscreen"])
+    was_minimized = bool(before["minimized"])
+    parked = False
+    if not was_offscreen and not was_minimized:
         park_offscreen(hwnd)
+        parked = True
+    body_error = False
     try:
         info: dict[str, Any] = {
             "before": before,
             "restore_requested": bool(restore),
+            "reason": reason,
+            "parked_for_operation": parked,
+            "restore_target": "offscreen" if was_offscreen else "minimized" if was_minimized else "onscreen",
+            "foreground_before": foreground_before,
         }
         yield info
+    except BaseException:
+        body_error = True
+        raise
     finally:
+        error: str | None = None
         try:
-            if restore and not restore_minimized:
-                result = bring_onscreen(hwnd, activate=False)
-                info["window_restored"] = bool(result.get("onscreen"))
-                info["window_after"] = result.get("after")
-            elif restore_minimized:
-                bot().user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE, no activation
-                info["window_restored"] = True
-            else:
+            if was_offscreen:
                 state = window_state(hwnd)
                 if not state["offscreen"]:
                     park_offscreen(hwnd)
-                info["window_restored"] = False
-                info["window_offscreen"] = True
-                info["window_after"] = window_state(hwnd)
+                info["window_restored"] = True
+                info["window_restore_target"] = "offscreen"
+            elif was_minimized:
+                bot().user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE, no activation
+                info["window_restored"] = True
+                info["window_restore_target"] = "minimized"
+            else:
+                result = bring_onscreen(hwnd, activate=False)
+                info["window_restored"] = bool(result.get("onscreen")) or bool(result.get("after", {}).get("readable"))
+                info["window_restore_target"] = "onscreen"
+                info["window_after"] = result.get("after")
         except Exception as exc:
             info["window_restored"] = False
             info["window_restore_error"] = str(exc)
+            error = str(exc)
+        try:
+            info["foreground_restored"] = _restore_user_foreground(
+                module, foreground_before, hwnd
+            )
+        except Exception as exc:
+            info["foreground_restored"] = False
+            info["foreground_restore_error"] = str(exc)
+        try:
+            info["window_after"] = info.get("window_after") or window_state(hwnd)
+        except Exception as exc:
+            info["window_after_error"] = str(exc)
+            if not body_error:
+                error = error or str(exc)
+    if error and not body_error:
+        raise SendFailed(
+            "The send finished but WeChat could not be restored to its original window state. "
+            f"Check WeChat manually before retrying: {error}"
+        )
 
 
 @contextmanager
@@ -1320,15 +1786,23 @@ def send_text(
                 cfg=cfg,
                 allow_non_whitelist=allow_non_whitelist,
             )
-        except BackgroundUnavailable:
+        except BackgroundUnavailable as exc:
             if not foreground:
-                raise
+                hint = getattr(exc, "hint", None) or (
+                    "Background text sending is unavailable. The CLI did not focus WeChat or move "
+                    "your mouse. Check the active chat and input box, then retry; pass "
+                    "--foreground only if you explicitly accept a brief focus change."
+                )
+                error = BackgroundUnavailable(str(exc), hint=hint)
+                error.__cause__ = exc
+                raise error from exc
             return _send_text_locked(
                 target,
                 text,
                 dry_run=dry_run,
                 cfg=cfg,
                 allow_non_whitelist=allow_non_whitelist,
+                foreground=foreground,
             )
 
 
@@ -1339,6 +1813,7 @@ def _send_text_locked(
     dry_run: bool = False,
     cfg: dict[str, Any] | None = None,
     allow_non_whitelist: bool = False,
+    foreground: bool = False,
 ) -> dict[str, Any]:
     """Send a message to an exact contact, verifying the target at every step."""
     module = bot()
@@ -1347,6 +1822,11 @@ def _send_text_locked(
     message = str(text or "").strip()
     if not message:
         raise SendFailed("Refusing to send an empty message.")
+    if not foreground:
+        raise BackgroundUnavailable(
+            "Foreground text fallback is disabled unless --foreground is passed.",
+            hint="No focus change was attempted. Retry with --foreground only when acceptable.",
+        )
 
     hwnd = require_window()
     img, _info = capture(hwnd)
@@ -1397,7 +1877,8 @@ def _send_text_locked(
         previous_clip = pyperclip.paste()
     except Exception:
         previous_clip = None
-    user_foreground = module.user32.GetForegroundWindow()
+    user_foreground = int(module.user32.GetForegroundWindow() or 0)
+    foreground_restored = True
 
     verified = False
     try:
@@ -1445,9 +1926,11 @@ def _send_text_locked(
         time.sleep(0.04)
     finally:
         try:
-            module.restore_user_foreground(user_foreground, hwnd)
+            foreground_restored = _restore_foreground_if_wechat(
+                module, user_foreground, hwnd
+            )
         except Exception:
-            pass
+            foreground_restored = False
         _restore_clipboard(previous_clip)
 
     time.sleep(0.35)
@@ -1462,6 +1945,9 @@ def _send_text_locked(
             "target": target,
             "active_title": title,
             "text": message,
+            "foreground_before": user_foreground,
+            "foreground_restored": foreground_restored,
+            "hwnd": hwnd,
         }
     if verdict == "UNCERTAIN":
         return {
@@ -1473,6 +1959,9 @@ def _send_text_locked(
             "target": target,
             "active_title": title,
             "text": message,
+            "foreground_before": user_foreground,
+            "foreground_restored": foreground_restored,
+            "hwnd": hwnd,
         }
     raise SendFailed(
         "No new outgoing bubble was detected after sending; treat this as not sent and "
@@ -1490,6 +1979,7 @@ def send_attachment(
     dry_run: bool = False,
     cfg: dict[str, Any] | None = None,
     allow_non_whitelist: bool = False,
+    foreground: bool = False,
 ) -> dict[str, Any]:
     """Send files/images by pasting CF_HDROP into the WeChat input box."""
     module = bot()
@@ -1501,6 +1991,15 @@ def send_attachment(
     missing = [str(path) for path in resolved if not path.is_file()]
     if missing:
         raise SendFailed(f"Attachment not found: {missing[0]}")
+    if not dry_run and not foreground:
+        raise BackgroundUnavailable(
+            "Attachment sending still requires the legacy foreground input path.",
+            hint=(
+                "The CLI did not focus WeChat or move your mouse. The attachment remains unsent. "
+                "Use send text for background-safe writes, or explicitly opt in with "
+                "--foreground when a brief focus change is acceptable."
+            ),
+        )
 
     hwnd = require_window()
     img, _info = capture(hwnd)
@@ -1556,8 +2055,9 @@ def send_attachment(
         previous_clip = pyperclip.paste()
     except Exception:
         previous_clip = None
-    user_foreground = module.user32.GetForegroundWindow()
+    user_foreground = int(module.user32.GetForegroundWindow() or 0)
     started_at = int(time.time())
+    foreground_restored = True
 
     try:
         module.activate_wechat(hwnd)
@@ -1601,9 +2101,14 @@ def send_attachment(
         time.sleep(0.04)
     finally:
         try:
-            module.restore_user_foreground(user_foreground, hwnd)
+            if user_foreground and user_foreground != hwnd:
+                foreground_restored = bool(
+                    module.restore_user_foreground(user_foreground, hwnd)
+                )
+            else:
+                foreground_restored = True
         except Exception:
-            pass
+            foreground_restored = False
         _restore_clipboard(previous_clip)
 
     return {
@@ -1615,6 +2120,7 @@ def send_attachment(
         "active_title": title,
         "files": [str(path) for path in resolved],
         "started_at": started_at,
+        "foreground_restored": foreground_restored,
     }
 
 
@@ -1625,6 +2131,7 @@ def send_file(
     dry_run: bool = False,
     cfg: dict[str, Any] | None = None,
     allow_non_whitelist: bool = False,
+    foreground: bool = False,
 ) -> dict[str, Any]:
     with send_lock():
         return send_attachment(
@@ -1633,6 +2140,7 @@ def send_file(
             dry_run=dry_run,
             cfg=cfg,
             allow_non_whitelist=allow_non_whitelist,
+            foreground=foreground,
         )
 
 
@@ -1643,6 +2151,7 @@ def send_image(
     dry_run: bool = False,
     cfg: dict[str, Any] | None = None,
     allow_non_whitelist: bool = False,
+    foreground: bool = False,
 ) -> dict[str, Any]:
     resolved = [Path(path).expanduser().resolve() for path in paths]
     invalid = [str(path) for path in resolved if path.suffix.lower() not in _IMAGE_EXTENSIONS]
@@ -1655,6 +2164,7 @@ def send_image(
             dry_run=dry_run,
             cfg=cfg,
             allow_non_whitelist=allow_non_whitelist,
+            foreground=foreground,
         )
 
 

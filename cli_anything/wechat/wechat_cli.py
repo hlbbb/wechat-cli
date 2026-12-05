@@ -81,6 +81,25 @@ def _root_dry_run(ctx: click.Context) -> bool:
     return bool(_root(ctx).get("dry_run"))
 
 
+_AUTO_OFFSCREEN_COMMANDS = {"state", "messages", "contacts"}
+
+
+def _auto_offscreen_enabled(
+    invoked_subcommand: str | None,
+    *,
+    restore: bool,
+    dry_run: bool,
+    default: bool,
+) -> bool:
+    """Auto-park only read-only window commands, never send/reply or dry-run."""
+    return bool(
+        invoked_subcommand in _AUTO_OFFSCREEN_COMMANDS
+        and not restore
+        and not dry_run
+        and default
+    )
+
+
 def _emit_error(
     command: str,
     code: str,
@@ -116,7 +135,11 @@ def _run(
     except backend.BackendError as exc:
         code = str(getattr(exc, "code", "internal_error") or "internal_error")
         exit_code = int(getattr(exc, "exit_code", 1) or 1)
-        _emit_error(command, code, str(exc), exit_code, _use_json(ctx))
+        message = str(exc)
+        hint = getattr(exc, "hint", None)
+        if hint:
+            message = f"{message} {hint}"
+        _emit_error(command, code, message, exit_code, _use_json(ctx))
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         _emit_error(command, "internal_error", str(exc), 1, _use_json(ctx))
 
@@ -354,11 +377,11 @@ def cli(
             code = str(getattr(exc, "code", "internal_error") or "internal_error")
             exit_code = int(getattr(exc, "exit_code", 1) or 1)
             _emit_error("root", code, str(exc), exit_code, use_json)
-    window_commands = {"state", "messages", "send", "reply", "contacts"}
-    auto_offscreen = (
-        ctx.invoked_subcommand in window_commands
-        and not restore_window
-        and backend.default_offscreen()
+    auto_offscreen = _auto_offscreen_enabled(
+        ctx.invoked_subcommand,
+        restore=restore_window,
+        dry_run=dry_run,
+        default=backend.default_offscreen(),
     )
     if (offscreen or auto_offscreen) and ctx.invoked_subcommand not in {None, "app"}:
         try:
@@ -405,7 +428,7 @@ def _app_status_data() -> dict[str, Any]:
 @app_group.command("restore")
 @click.pass_context
 def app_restore(ctx: click.Context) -> None:
-    """Restore a minimized or off-screen WeChat window so OCR can work."""
+    """Restore a minimized/off-screen window and return focus to the previous window."""
     if _root_dry_run(ctx):
         _run(
             ctx,
@@ -422,6 +445,7 @@ def app_restore(ctx: click.Context) -> None:
             f"restored: {_get(data, 'restored')}",
             f"window: {_get(_get(data, 'after', {}), 'width')}x{_get(_get(data, 'after', {}), 'height')}",
             f"readable: {_get(_get(data, 'after', {}), 'readable')}",
+            f"foreground_restored: {_get(data, 'foreground_restored')}",
         ],
     )
 
@@ -446,6 +470,7 @@ def app_offscreen(ctx: click.Context) -> None:
             f"parked: {_get(data, 'parked')}",
             f"position: {_get(_get(data, 'after', {}), 'left')},{_get(_get(data, 'after', {}), 'top')}",
             f"size: {_get(_get(data, 'after', {}), 'width')}x{_get(_get(data, 'after', {}), 'height')}",
+            f"foreground_restored: {_get(data, 'foreground_restored')}",
         ],
     )
 
@@ -700,7 +725,7 @@ def send_group() -> None:
 @click.option(
     "--foreground",
     is_flag=True,
-    help="Allow the legacy foreground fallback (may briefly focus WeChat).",
+    help="Allow a fallback to the legacy foreground path if background text fails; does not force foreground.",
 )
 @click.pass_context
 def send_text(
@@ -746,6 +771,11 @@ def send_text(
 )
 @click.option("--dry-run", "local_dry_run", is_flag=True, help="Validate without sending.")
 @click.option("--allow-non-whitelist", is_flag=True, help="Explicitly allow a contact outside the whitelist.")
+@click.option(
+    "--foreground",
+    is_flag=True,
+    help="Required for real attachment sends; briefly focuses WeChat and restores the previous foreground window.",
+)
 @click.pass_context
 def send_file(
     ctx: click.Context,
@@ -753,6 +783,7 @@ def send_file(
     file_path: Path,
     local_dry_run: bool,
     allow_non_whitelist: bool,
+    foreground: bool,
 ) -> None:
     """Send one file, then verify it in the local database."""
     dry_run = local_dry_run or _root_dry_run(ctx)
@@ -766,6 +797,7 @@ def send_file(
             file_path,
             dry_run=dry_run,
             allow_non_whitelist=allow_non_whitelist,
+            foreground=foreground,
         ),
         lambda data: [
             "dry-run: file not sent"
@@ -789,6 +821,11 @@ def send_file(
 )
 @click.option("--dry-run", "local_dry_run", is_flag=True, help="Validate without sending.")
 @click.option("--allow-non-whitelist", is_flag=True, help="Explicitly allow a contact outside the whitelist.")
+@click.option(
+    "--foreground",
+    is_flag=True,
+    help="Required for real attachment sends; briefly focuses WeChat and restores the previous foreground window.",
+)
 @click.pass_context
 def send_image(
     ctx: click.Context,
@@ -796,6 +833,7 @@ def send_image(
     paths: tuple[Path, ...],
     local_dry_run: bool,
     allow_non_whitelist: bool,
+    foreground: bool,
 ) -> None:
     """Send one or more images, then verify them in the local database."""
     dry_run = local_dry_run or _root_dry_run(ctx)
@@ -809,6 +847,7 @@ def send_image(
             list(paths),
             dry_run=dry_run,
             allow_non_whitelist=allow_non_whitelist,
+            foreground=foreground,
         ),
         lambda data: [
             "dry-run: images not sent"
@@ -828,13 +867,25 @@ def reply_group() -> None:
 @reply_group.command("draft")
 @click.option("-t", "--target", required=True, help="Exact contact name.")
 @click.option("--text", default=None, help="Incoming text; defaults to pending messages.")
+@click.option("--allow-non-whitelist", is_flag=True, help="Explicitly allow a contact outside the whitelist.")
 @click.pass_context
-def reply_draft(ctx: click.Context, target: str, text: str | None) -> None:
+def reply_draft(
+    ctx: click.Context,
+    target: str,
+    text: str | None,
+    allow_non_whitelist: bool,
+) -> None:
     """Generate a draft without sending it."""
     _run(
         ctx,
         "reply.draft",
-        lambda: _call("reply", ("draft",), target, text=text),
+        lambda: _call(
+            "reply",
+            ("draft",),
+            target,
+            text=text,
+            allow_non_whitelist=allow_non_whitelist,
+        ),
         lambda data: [
             f"target: {data.get('target', target)}",
             f"incoming: {data.get('incoming')}",
@@ -846,14 +897,26 @@ def reply_draft(ctx: click.Context, target: str, text: str | None) -> None:
 @reply_group.command("auto")
 @click.option("-t", "--target", required=True, help="Exact contact name.")
 @click.option("--dry-run", "local_dry_run", is_flag=True, help="Generate without sending.")
+@click.option("--allow-non-whitelist", is_flag=True, help="Explicitly allow a contact outside the whitelist.")
 @click.pass_context
-def reply_auto(ctx: click.Context, target: str, local_dry_run: bool) -> None:
+def reply_auto(
+    ctx: click.Context,
+    target: str,
+    local_dry_run: bool,
+    allow_non_whitelist: bool,
+) -> None:
     """Read pending messages, generate a reply, and send it."""
     dry_run = local_dry_run or _root_dry_run(ctx)
     _run(
         ctx,
         "reply.auto",
-        lambda: _call("reply", ("auto",), target, dry_run=dry_run),
+        lambda: _call(
+            "reply",
+            ("auto",),
+            target,
+            dry_run=dry_run,
+            allow_non_whitelist=allow_non_whitelist,
+        ),
         lambda data: [
             "dry-run: reply not sent"
             if data.get("dry_run")

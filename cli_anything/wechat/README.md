@@ -51,10 +51,11 @@ app      status | restore | capture -o PATH | doctor
 state    snapshot | layout | active
 contacts list | open NAME
 messages list [--limit N] | pending
-send     text -t NAME --text TEXT [--dry-run]
-         file -t NAME --path FILE [--dry-run]
-         image -t NAME --path IMG [--path IMG ...] [--dry-run]
-reply    draft -t NAME [--text TEXT] | auto -t NAME [--dry-run]
+send     text -t NAME --text TEXT [--dry-run] [--allow-non-whitelist] [--foreground]
+         file -t NAME --path FILE [--dry-run] [--allow-non-whitelist] [--foreground]
+         image -t NAME --path IMG [--path IMG ...] [--dry-run] [--allow-non-whitelist] [--foreground]
+reply    draft -t NAME [--text TEXT] [--allow-non-whitelist]
+         auto -t NAME [--dry-run] [--allow-non-whitelist]
 kb       list | add PATH | search QUERY | remove DOC_ID
 daemon   start | stop | status | logs [--limit N]
 config   show | get KEY | set KEY VALUE | path | init [--force]
@@ -86,10 +87,11 @@ cli-anything-wechat --json messages list --limit 10
 
 cli-anything-wechat --json send text -t "好友备注A" --text "收到，稍后回复你"
 cli-anything-wechat --json send text -t "好友备注A" --text "测试" --dry-run
-cli-anything-wechat --offscreen --json send file -t "好友备注A" --path ".\report.xlsm" --allow-non-whitelist
-cli-anything-wechat --offscreen --json send image -t "好友备注A" --path ".\a.png" --path ".\b.jpg" --allow-non-whitelist
+cli-anything-wechat --offscreen --json send file -t "好友备注A" --path ".\report.xlsm" --allow-non-whitelist --foreground
+cli-anything-wechat --offscreen --json send image -t "好友备注A" --path ".\a.png" --path ".\b.jpg" --allow-non-whitelist --foreground
 cli-anything-wechat --json reply draft -t "好友备注A"
 cli-anything-wechat --json reply auto -t "好友备注A" --dry-run
+cli-anything-wechat --json reply auto -t "'K" --allow-non-whitelist
 
 cli-anything-wechat --json kb list
 cli-anything-wechat --json kb add .\notes.md
@@ -139,6 +141,24 @@ Failures are also a single line and use the process exit code:
   matcher is not used for write paths.
 - **Header re-verification.** Before sending, the active chat header is captured
   and OCR'd again. A mismatch aborts with exit code 2.
+- **Contact switching prefers UIA search.** `contacts open` and send preparation
+  read the main `chat_input_field` name, then use the UIA search button, the
+  independent search popup (found by pid/title/size via `EnumWindows`),
+  `ValuePattern.SetValue`, an exact-name `ListItem`, and a PostMessage click on
+  its center. The path does not call activate/park or move the window, but the
+  search popup itself may briefly bring WeChat forward. `open_contact` restores
+  the previous foreground in `finally` only while the current foreground still
+  belongs to the WeChat process; if the user switched to another process, it
+  never steals focus back. `send text` has the same outer fallback, plus a
+  second check after database verification. The OCR sidebar path is only a
+  fallback when UIA or the search window is unavailable; a search with no exact
+  result is a hard `target_mismatch`.
+- **Foreground restoration uses AttachThreadInput when needed.**
+  `_force_foreground` attaches the current/target input threads, raises the
+  target with `SetWindowPos`/`BringWindowToTop`/`SetForegroundWindow`, then
+  detaches. It never calls `SetCursorPos` or moves the mouse. It is only used
+  while WeChat still owns the foreground; if the user switched to another
+  process, focus is left alone.
 - **Group chats are rejected.** `send` and `reply auto` refuse any target that
   the upstream heuristic identifies as a group.
 - **Whitelist and blacklist gates.** With `whitelist_mode=true`, only exact
@@ -150,10 +170,26 @@ Failures are also a single line and use the process exit code:
   returns `wechat_not_readable` (exit 3); run `app restore` first. The CLI never
   returns empty OCR data as if it were a successful read.
 - **`--restore` only when you want to see WeChat.** It brings the window back
-  on screen before the command. Unattended callers should omit it.
-- **The window stays where you put it by default.** Commands do not move
-  WeChat. Use `--offscreen` to park it at `-3000,-3000` for background work,
-  and `--restore` (or `app onscreen`) only when you want to see it.
+  on screen before the command and returns keyboard focus to the window that
+  had it before. Unattended callers should omit it.
+- **The window stays where you put it by default.** Default sends do not move,
+  park, or activate WeChat. `--offscreen` remains an explicit compatibility
+  path that parks the window for background work and returns focus to the
+  previous window; `--restore` (or `app onscreen`) brings it back. `--dry-run`
+  never changes the window. `cli_default_offscreen=true` no longer auto-parks
+  `send`/`reply`; only an explicit `--offscreen` does.
+- **Background sends never steal focus by default.** `send text` records the
+  foreground window before input and restores it if WeChat takes focus; the
+  result reports `foreground_restored`. Before restoring, it re-reads the
+  current foreground and does not steal focus back if the user already moved to
+  another window. UIA infrastructure failures (missing module or control) fail
+  immediately without switching chats; only a real title mismatch triggers
+  `open_contact`. If background text injection fails, the CLI returns
+  `background_unavailable` with a hint and does not activate WeChat or move the
+  mouse. `send text --foreground` only permits a fallback; it does not force
+  foreground. Attachment sends require `--foreground` because CF_HDROP paste
+  still depends on the foreground input path, and they also restore the previous
+  foreground window afterwards.
 - **`app doctor` separates diagnostics from write gates.** `ok` only means core
   checks passed. `ready_for_send` additionally requires a configured API key;
   `ready_for_reply` additionally requires a usable knowledge base. A missing key
@@ -162,7 +198,12 @@ Failures are also a single line and use the process exit code:
 - **Attachments are verified in the database.** `send file` and `send image`
   paste real file paths as `CF_HDROP`, press Enter, then poll the local database
   for the new file/image message and return `verified=true` with its time and
-  `local_id`.
+  `local_id`. Image verification accepts `kind=image`, or `kind=file` when its
+  text matches one of the filenames sent in this batch and `file_ext` is an
+  image extension (small PNGs can be recorded as files by WeChat). Only
+  outgoing messages are accepted: `sender == "我"` or
+  `sender_username == payload["account"]`; an incoming message with the same
+  text or filename does not count as a successful send.
 - **Input-box draft guard.** Before pasting, the CLI runs Ctrl+A/Ctrl+C and reads
   the selection from the clipboard. If the box contains any draft, the send is
   aborted with `send_failed` instead of appending or corrupting the message.
@@ -185,10 +226,10 @@ enabling automatic replies.
 
 ```powershell
 # One file
-cli-anything-wechat --offscreen --json send file -t "'K" --path ".\report.xlsm" --allow-non-whitelist
+cli-anything-wechat --offscreen --json send file -t "'K" --path ".\report.xlsm" --allow-non-whitelist --foreground
 
 # One or more images
-cli-anything-wechat --offscreen --json send image -t "'K" --path ".\a.png" --path ".\b.jpg" --allow-non-whitelist
+cli-anything-wechat --offscreen --json send image -t "'K" --path ".\a.png" --path ".\b.jpg" --allow-non-whitelist --foreground
 
 # Rehearse without pressing Enter
 cli-anything-wechat --offscreen --json send file -t "'K" --path ".\report.xlsm" --allow-non-whitelist --dry-run

@@ -23,22 +23,22 @@ strict safety gates for agent use.
 | Command | Purpose |
 | --- | --- |
 | `app status` | Window presence, hwnd, version, size |
-| `app restore` | Restore a minimized/off-screen window so OCR can work |
+| `app restore` | Restore a minimized/off-screen window and return focus to the previous window |
 | `app capture -o PATH` | Save a PNG and return path/width/height/sha256 |
 | `app doctor` | Window, capture, layout, OCR, config, API key, KB checks |
 | `state snapshot` | Active title, layout, bubbles, pending, contacts, warning |
 | `state layout` | Calibrated layout numbers only |
 | `state active` | Active title and whitelist hit |
 | `contacts list` | Sidebar names, y positions, red badges |
-| `contacts open NAME` | Switch conversation and verify the header |
+| `contacts open NAME` | Switch via UIA search first, verify chat_input_field; OCR sidebar is fallback |
 | `messages list --limit N` | Recent bubbles with `role` of `me` or `them` |
 | `messages pending` | Incoming messages after the last outgoing bubble |
 | `send text -t NAME --text TEXT` | Strict check, send, green-bubble verification |
 | `send text ... --dry-run` | Validate and return `would_send` only |
-| `send file -t NAME --path FILE` | Attach a file via CF_HDROP, send, verify in the local DB |
-| `send image -t NAME --path IMG` | Attach one or more images, send, verify in the local DB |
-| `reply draft -t NAME [--text TEXT]` | Generate a draft; never send |
-| `reply auto -t NAME` | Read pending, generate, send |
+| `send file -t NAME --path FILE [--foreground]` | CF_HDROP attachment; `--foreground` is required for a real send and restores the previous foreground window |
+| `send image -t NAME --path IMG [--foreground]` | Same as file send; accepts `kind=image` or a filename-matched `kind=file` receipt |
+| `reply draft -t NAME [--text TEXT] [--allow-non-whitelist]` | Generate a draft; never send |
+| `reply auto -t NAME [--allow-non-whitelist]` | Read pending, generate, send |
 | `kb list` | List indexed documents |
 | `kb add PATH` | Add a local document |
 | `kb search QUERY` | Search with the configured mode |
@@ -77,14 +77,29 @@ Failure:
 
 Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
 `target_mismatch`, `config_missing`, `config_invalid`, `api_error`, `send_failed`,
-`unsupported`, `db_unavailable`, `db_error`, `internal_error`.
+`unsupported`, `background_unavailable`, `db_unavailable`, `db_error`, `internal_error`.
 
 ## Agent Workflow
 
 1. Run `app doctor` or `app status` first; stop if WeChat is not running.
-   Commands leave WeChat where the user put it. For background work, pass
-   `--offscreen` to park it at `-3000,-3000`; use `app onscreen` or
-   `--restore` only when the user wants to see WeChat.
+   Default sends do not move, park, or activate WeChat; `--dry-run` does not
+   change the window either. `--offscreen` is an explicit compatibility path
+   that parks it at `-3000,-3000` and returns focus to the previous window; use
+   `app onscreen` or `--restore` only when the user wants to see WeChat. `app
+   restore` also returns focus to the previous window.
+   `cli_default_offscreen=true` does not auto-park `send`/`reply`; only an
+   explicit `--offscreen` does.
+   Contact switching uses the main UIA search button + independent search popup
+   (found by pid/title/size), `ValuePattern.SetValue`, an exact-name result
+   `ListItem`, and a PostMessage click. The path itself does not activate or
+   park WeChat, but the search popup may briefly bring WeChat forward;
+   `open_contact` restores the previous foreground in `finally`, and `send text`
+   has the same outer fallback plus a second check after database verification.
+   It never steals focus back if the user switched to another process. The OCR
+   sidebar path is only a fallback when UIA/search is unavailable; no exact
+   search result is a hard `target_mismatch`.
+   Foreground restoration uses AttachThreadInput + SetForegroundWindow when
+   needed; it never moves the mouse.
 2. For history, exact timestamps, group senders, images, or files, use
    `db doctor` → `db sessions` → `db messages` / `db media`. This reads the
    local decrypted database and is much faster and more complete than OCR.
@@ -97,6 +112,14 @@ Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
    names from `contacts list`, and keep the contact in the whitelist.
    For a one-off send outside the whitelist, pass `--allow-non-whitelist`;
    group and blacklist checks still apply.
+   Background text sends record the foreground window and restore it if WeChat
+   takes focus (`foreground_restored` in the result). They re-read the current
+   foreground first and do not steal it back if the user moved away. UIA
+   infrastructure failures fail immediately without switching chats; only a
+   real title mismatch triggers `open_contact`. Background failures do not
+   activate WeChat or move the mouse; `send text --foreground` only allows a
+   fallback and does not force foreground. File/image real sends require
+   `--foreground` because CF_HDROP paste still uses the foreground input path.
 7. Treat `target_mismatch` as a hard stop. Do not retry with a prefix or a
    guessed name.
 8. For KB deletion, pass the document id from `kb list`; never delete files
@@ -121,8 +144,11 @@ Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
 - `--dry-run` performs no send, switch, daemon action, or config write.
 - Before pasting, the CLI reads the input box through Ctrl+A/Ctrl+C and aborts
   if a draft exists, so automated text is never appended to the user's draft.
-- File/image sends use CF_HDROP and are verified by polling the local database;
-  `verified=false` means check manually, do not blindly retry.
+- File/image sends use CF_HDROP and are verified by polling the local database.
+  Images accept `kind=image` or a filename-matched `kind=file` whose `file_ext`
+  is an image extension. Only outgoing messages count (`sender == "我"` or
+  `sender_username == payload["account"]`). `verified=false` means check
+  manually, do not blindly retry.
 - KB deletion uses Send2Trash; no permanent-delete fallback.
 - `reply draft/auto` sends message context to the configured API endpoint.
 - `db` reads are local-only and never touch the network.
