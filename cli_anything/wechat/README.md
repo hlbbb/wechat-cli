@@ -29,7 +29,7 @@ cli-anything-wechat --json config init
 `db` commands additionally require `wchat-core-min` in the same `.venv`:
 
 ```powershell
-& ..\.venv\Scripts\python.exe -m pip install -e C:\Users\Zyz\Documents\projects\wechat-core-min
+& ..\.venv\Scripts\python.exe -m pip install wchat-core-min
 ```
 
 Use `--home PATH` to point at another WeChat-AI-AutoReply installation. The

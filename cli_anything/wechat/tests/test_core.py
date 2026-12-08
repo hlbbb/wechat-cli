@@ -584,6 +584,84 @@ def test_temporary_offscreen_preserves_body_exception(monkeypatch):
     assert info["window_restore_error"] == "restore failed"
 
 
+def test_fit_rect_keeps_valid_rect():
+    assert backend._fit_rect_to_work_area(
+        [512, 216, 1536, 1007], (0, 0, 2560, 1440)
+    ) == [512, 216, 1536, 1007]
+
+
+def test_fit_rect_centers_offscreen_rect():
+    assert backend._fit_rect_to_work_area(
+        [-3000, -3000, 1100, 750], (0, 0, 2560, 1440)
+    ) == [680, 320, 1200, 800]
+
+
+def test_fit_rect_clamps_oversized_rect():
+    assert backend._fit_rect_to_work_area(
+        [100, 100, 3000, 2000], (0, 0, 2560, 1440)
+    ) == [0, 0, 2560, 1440]
+
+
+def test_toggle_window_parks_when_visible(monkeypatch):
+    monkeypatch.setattr(backend, "require_window", lambda: 321)
+    monkeypatch.setattr(
+        backend,
+        "window_state",
+        lambda hwnd: {"minimized": False, "offscreen": False, "readable": True},
+    )
+    monkeypatch.setattr(
+        backend,
+        "park_offscreen",
+        lambda hwnd=None, restore_to=None: {
+            "parked": True,
+            "foreground_restored": True,
+        },
+    )
+    result = backend.toggle_window()
+    assert result["action"] == "offscreen"
+    assert result["parked"] is True
+
+
+def test_toggle_window_restores_when_offscreen(monkeypatch):
+    monkeypatch.setattr(backend, "require_window", lambda: 321)
+    monkeypatch.setattr(
+        backend,
+        "window_state",
+        lambda hwnd: {"minimized": False, "offscreen": True, "readable": True},
+    )
+    monkeypatch.setattr(
+        backend,
+        "bring_onscreen",
+        lambda hwnd=None, activate=True: {"onscreen": True, "activated": True},
+    )
+    result = backend.toggle_window()
+    assert result["action"] == "onscreen"
+    assert result["onscreen"] is True
+
+
+def test_foreground_restore_target_uses_current_non_wechat():
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 555
+
+    class FakeModule:
+        user32 = FakeUser32()
+
+    assert backend._foreground_restore_target(FakeModule(), 321) == 555
+
+
+def test_foreground_restore_target_uses_saved_when_wechat_foreground(monkeypatch):
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 321
+
+    class FakeModule:
+        user32 = FakeUser32()
+
+    monkeypatch.setattr(backend, "_saved_user_foreground", lambda: 777)
+    assert backend._foreground_restore_target(FakeModule(), 321) == 777
+
+
 def test_restore_user_foreground_does_not_steal_when_user_moved_away():
     calls = []
 
@@ -750,12 +828,175 @@ def test_send_text_foreground_explicit_opt_in(monkeypatch):
     assert attempts == ["background", "foreground"]
 
 
-def test_attachment_send_default_refuses_foreground(monkeypatch, tmp_path):
+def test_send_text_never_unminimizes_window(monkeypatch):
+    @contextmanager
+    def fake_send_lock(timeout=30.0):
+        yield
+
+    def fake_background(*args, **kwargs):
+        raise backend.BackgroundUnavailable("WeChat is minimized")
+
+    require_window_calls = []
+    monkeypatch.setattr(backend, "send_lock", fake_send_lock)
+    monkeypatch.setattr(backend, "_send_text_background", fake_background)
+    monkeypatch.setattr(
+        backend,
+        "require_window",
+        lambda: require_window_calls.append(True) or 1,
+    )
+    with pytest.raises(backend.BackgroundUnavailable):
+        backend.send_text("好友备注A", "你好")
+    assert require_window_calls == []
+
+
+def test_foreground_text_send_requires_config_opt_in(monkeypatch):
+    monkeypatch.setattr(backend, "assert_sendable", lambda *args, **kwargs: None)
+    with pytest.raises(backend.SendFailed, match="allow_foreground_send"):
+        backend._send_text_locked(
+            "好友备注A",
+            "你好",
+            foreground=True,
+            cfg=_cfg(),
+        )
+
+
+def test_foreground_attachment_send_requires_config_opt_in(tmp_path):
     source = tmp_path / "a.png"
     source.write_bytes(b"x")
-    with pytest.raises(backend.BackgroundUnavailable) as exc_info:
-        backend.send_attachment("好友备注A", [source])
-    assert "--foreground" in exc_info.value.hint
+    with pytest.raises(backend.SendFailed, match="allow_foreground_send"):
+        backend.send_attachment(
+            "好友备注A",
+            [source],
+            foreground=True,
+            cfg=_cfg(),
+        )
+
+
+def test_attachment_default_uses_hidden_dialog(monkeypatch, tmp_path):
+    source = tmp_path / "a.png"
+    source.write_bytes(b"x")
+    calls = []
+
+    def fake_dialog(*args, **kwargs):
+        calls.append("dialog")
+        return {"sent": True, "hidden_dialog": True}
+
+    monkeypatch.setattr(backend, "_send_attachment_via_dialog", fake_dialog)
+    monkeypatch.setattr(
+        backend,
+        "_send_attachment_locked",
+        lambda *args, **kwargs: pytest.fail("foreground path used by default"),
+    )
+    result = backend.send_attachment("好友备注A", [source], cfg=_cfg())
+    assert result["hidden_dialog"] is True
+    assert calls == ["dialog"]
+
+
+def test_hidden_dialog_path_does_not_activate_main_window(monkeypatch, tmp_path):
+    source = tmp_path / "a.png"
+    source.write_bytes(b"x")
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+    class FakeModule:
+        user32 = FakeUser32()
+
+        def activate_wechat(self, hwnd):
+            pytest.fail("hidden dialog path activated the main window")
+
+    class FakeValuePattern:
+        Value = ""
+
+    class FakeEdit:
+        def GetValuePattern(self):
+            return FakeValuePattern()
+
+    monkeypatch.setattr(backend, "assert_sendable", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "bot", lambda: FakeModule())
+    monkeypatch.setattr(backend, "require_window", lambda: 321)
+    monkeypatch.setattr(
+        backend,
+        "window_state",
+        lambda hwnd: {
+            "minimized": False,
+            "offscreen": True,
+            "left": 2580,
+            "top": 20,
+        },
+    )
+    monkeypatch.setattr(backend, "_active_title_any", lambda hwnd: "好友备注A")
+    monkeypatch.setattr(backend, "is_group_strict", lambda name: False)
+    monkeypatch.setattr(backend, "_input_is_empty", lambda hwnd: True)
+    monkeypatch.setattr(backend, "_attach_one_via_dialog", lambda hwnd, path: None)
+    monkeypatch.setattr(
+        backend, "_uia_input_control", lambda hwnd: (None, FakeEdit())
+    )
+    monkeypatch.setattr(backend, "_post_enter", lambda hwnd: None)
+
+    result = backend._send_attachment_via_dialog(
+        "好友备注A",
+        [source],
+        cfg=_cfg(),
+    )
+    assert result["hidden_dialog"] is True
+    assert result["sent"] is True
+
+
+def test_hidden_dialog_aborts_if_user_typed_text(monkeypatch, tmp_path):
+    source = tmp_path / "a.png"
+    source.write_bytes(b"x")
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 999
+
+    class FakeModule:
+        user32 = FakeUser32()
+
+    class FakeValuePattern:
+        Value = "jix"
+
+    class FakeEdit:
+        def GetValuePattern(self):
+            return FakeValuePattern()
+
+    monkeypatch.setattr(backend, "assert_sendable", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend, "bot", lambda: FakeModule())
+    monkeypatch.setattr(backend, "require_window", lambda: 321)
+    monkeypatch.setattr(
+        backend,
+        "window_state",
+        lambda hwnd: {
+            "minimized": False,
+            "offscreen": True,
+            "left": 2580,
+            "top": 20,
+        },
+    )
+    monkeypatch.setattr(backend, "_active_title_any", lambda hwnd: "好友备注A")
+    monkeypatch.setattr(backend, "is_group_strict", lambda name: False)
+    monkeypatch.setattr(backend, "_input_is_empty", lambda hwnd: True)
+    monkeypatch.setattr(backend, "_attach_one_via_dialog", lambda hwnd, path: None)
+    monkeypatch.setattr(
+        backend, "_uia_input_control", lambda hwnd: (None, FakeEdit())
+    )
+    monkeypatch.setattr(
+        backend, "_restore_foreground_if_wechat", lambda *args, **kwargs: True
+    )
+    monkeypatch.setattr(
+        backend,
+        "_post_enter",
+        lambda hwnd: pytest.fail("Enter must not be pressed when the user typed text"),
+    )
+
+    with pytest.raises(backend.SendFailed, match="user-typed text"):
+        backend._send_attachment_via_dialog(
+            "好友备注A",
+            [source],
+            cfg=_cfg(),
+        )
 
 
 def test_send_wrappers_do_not_park_or_activate_by_default(monkeypatch, tmp_path):
@@ -1286,7 +1527,9 @@ def test_open_contact_uses_uia_search_when_sidebar_missing(monkeypatch):
     )
     monkeypatch.setattr(backend, "time", _FakeClock())
 
-    result = backend.open_contact("'K", cfg=_cfg(whitelist=["'K"]))
+    result = backend.open_contact(
+        "'K", cfg=_cfg(whitelist=["'K"], allow_transient_focus=True)
+    )
     assert result["via"] == "uia_search"
     assert result["active_title"] == "'K"
     assert result["foreground_before"] == 999
@@ -1327,7 +1570,9 @@ def test_open_contact_falls_back_to_ocr_when_search_window_missing(monkeypatch):
         or {"switched": True, "via": "ocr", "active_title": target},
     )
 
-    result = backend.open_contact("'K", cfg=_cfg(whitelist=["'K"]))
+    result = backend.open_contact(
+        "'K", cfg=_cfg(whitelist=["'K"], allow_transient_focus=True)
+    )
     assert result["via"] == "ocr"
     assert ocr_calls == [(321, "'K")]
     assert (321, 10, 10) in clicks
@@ -1367,7 +1612,9 @@ def test_open_contact_search_no_result_raises_target_mismatch(monkeypatch):
     with pytest.raises(
         backend.TargetMismatch, match="not found in WeChat search results"
     ):
-        backend.open_contact("'K", cfg=_cfg(whitelist=["'K"]))
+        backend.open_contact(
+            "'K", cfg=_cfg(whitelist=["'K"], allow_transient_focus=True)
+        )
     assert ocr_calls == []
     assert state["foreground"] == 999
     assert state["foreground"] == 999
@@ -1406,6 +1653,33 @@ def test_open_contact_rejects_group_title_before_search(monkeypatch):
         backend.open_contact("好友备注A", cfg=_cfg())
     assert search_calls == []
     assert ocr_calls == []
+
+
+def test_open_contact_defaults_to_ocr_without_transient_focus(monkeypatch):
+    state = {"title": "其他会话", "foreground": 999}
+    ocr_calls = []
+    search_calls = []
+    monkeypatch.setattr(backend, "require_window", lambda: 321)
+    monkeypatch.setattr(backend, "is_group_strict", lambda name: False)
+    monkeypatch.setattr(
+        backend, "_uia_input_control", lambda hwnd: (None, _FakeChatEdit(state))
+    )
+    monkeypatch.setattr(
+        backend,
+        "_open_contact_via_ocr",
+        lambda hwnd, target: ocr_calls.append((hwnd, target))
+        or {"switched": True, "via": "ocr", "active_title": target},
+    )
+    monkeypatch.setattr(
+        backend,
+        "_open_contact_via_search",
+        lambda *args, **kwargs: search_calls.append(args) or {},
+    )
+
+    result = backend.open_contact("好友备注A", cfg=_cfg())
+    assert result["via"] == "ocr"
+    assert ocr_calls == [(321, "好友备注A")]
+    assert search_calls == []
 
 
 def test_restore_foreground_if_wechat_does_not_steal_after_user_switch():

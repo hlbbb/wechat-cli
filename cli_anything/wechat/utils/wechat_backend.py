@@ -91,6 +91,30 @@ _BOT: Any = None
 _KB: Any = None
 _MV: Any = None
 _HOME: Path | None = None
+_UIA_READY = False
+
+
+def _enable_dpi_awareness() -> None:
+    """Keep GetWindowRect/GetSystemMetrics in the same physical pixel space."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+_enable_dpi_awareness()
 
 
 def _upstream_dir() -> Path:
@@ -330,8 +354,56 @@ class WindowInfo:
         }
 
 
+def _real_main_window() -> int | None:
+    """Pick the visible WeChat chat window, never a tiny helper window."""
+    module = bot()
+    candidates: list[tuple[int, int, bool]] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_proc(hwnd: int, _lparam: int) -> bool:
+        try:
+            length = int(module.user32.GetWindowTextLengthW(hwnd))
+            if length <= 0:
+                return True
+            title = ctypes.create_unicode_buffer(length + 1)
+            module.user32.GetWindowTextW(hwnd, title, length + 1)
+            if title.value.strip() != "微信":
+                return True
+            class_name = ctypes.create_unicode_buffer(256)
+            module.user32.GetClassNameW(hwnd, class_name, 256)
+            if class_name.value != "Qt51514QWindowIcon":
+                return True
+            if not module.user32.IsWindowVisible(hwnd):
+                return True
+            rect = wintypes.RECT()
+            module.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            width = max(1, int(rect.right - rect.left))
+            height = max(1, int(rect.bottom - rect.top))
+            has_render_child = bool(
+                module.user32.FindWindowExW(
+                    hwnd, None, "MMUIRenderSubWindowHW", None
+                )
+            )
+            candidates.append((width * height, int(hwnd), has_render_child))
+        except Exception:
+            pass
+        return True
+
+    try:
+        module.user32.EnumWindows(enum_proc, 0)
+    except Exception:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[2], item[0]), reverse=True)
+    return candidates[0][1]
+
+
 def require_window() -> int:
     """Return the WeChat HWND or raise WeChatNotFound."""
+    real = _real_main_window()
+    if real:
+        return real
     module = bot()
     try:
         hwnd, _version = module.get_wechat_hwnd()
@@ -351,7 +423,17 @@ def window_state(hwnd: int) -> dict[str, Any]:
     height = int(rect.bottom - rect.top)
     visible = bool(module.user32.IsWindowVisible(hwnd))
     iconic = bool(module.user32.IsIconic(hwnd))
-    offscreen = int(rect.left) <= -1000 or int(rect.top) <= -1000
+    bounds = _virtual_screen_bounds()
+    if bounds:
+        vx, vy, vw, vh = bounds
+        offscreen = (
+            int(rect.left) <= -1000
+            or int(rect.top) <= -1000
+            or int(rect.left) >= vx + vw
+            or int(rect.top) >= vy + vh
+        )
+    else:
+        offscreen = int(rect.left) <= -1000 or int(rect.top) <= -1000
     unreadable_offscreen = int(rect.left) < -10000 or int(rect.top) < -10000
     readable = (
         visible
@@ -372,6 +454,21 @@ def window_state(hwnd: int) -> dict[str, Any]:
         "top": int(rect.top),
         "readable": readable,
     }
+
+
+def _virtual_screen_bounds() -> tuple[int, int, int, int] | None:
+    """Return the virtual screen bounds for all monitors, if available."""
+    module = bot()
+    try:
+        vx = int(module.user32.GetSystemMetrics(76))
+        vy = int(module.user32.GetSystemMetrics(77))
+        vw = int(module.user32.GetSystemMetrics(78))
+        vh = int(module.user32.GetSystemMetrics(79))
+    except Exception:
+        return None
+    if vw <= 0 or vh <= 0:
+        return None
+    return vx, vy, vw, vh
 
 
 def _restore_user_foreground(module: Any, previous_hwnd: int | None, hwnd: int) -> bool:
@@ -565,6 +662,56 @@ def _save_onscreen_rect(rect: list[int]) -> None:
     _write_window_state(state)
 
 
+_SHELL_FOREGROUND_CLASSES = {
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+}
+
+
+def _is_user_foreground(module: Any, hwnd: int) -> bool:
+    hwnd = int(hwnd or 0)
+    if not hwnd:
+        return False
+    try:
+        class_name = ctypes.create_unicode_buffer(256)
+        module.user32.GetClassNameW(hwnd, class_name, 256)
+    except Exception:
+        return True
+    return class_name.value not in _SHELL_FOREGROUND_CLASSES
+
+
+def _remember_user_foreground(hwnd: int, foreground: int) -> None:
+    if not foreground or int(foreground) == int(hwnd):
+        return
+    if not _is_user_foreground(bot(), foreground):
+        return
+    state = _read_window_state()
+    state["user_foreground"] = int(foreground)
+    _write_window_state(state)
+
+
+def _saved_user_foreground() -> int:
+    value = _read_window_state().get("user_foreground")
+    try:
+        return int(value) if int(value or 0) > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _foreground_restore_target(module: Any, hwnd: int) -> int:
+    current = int(module.user32.GetForegroundWindow() or 0)
+    if current and current != int(hwnd) and _is_user_foreground(module, current):
+        return current
+    saved = _saved_user_foreground()
+    if saved and _is_user_foreground(module, saved):
+        return saved
+    return 0
+
+
 def default_offscreen() -> bool:
     """Whether window-touching commands should park WeChat off-screen."""
     try:
@@ -575,7 +722,11 @@ def default_offscreen() -> bool:
     return bool(value)
 
 
-def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
+def park_offscreen(
+    hwnd: int | None = None,
+    *,
+    restore_to: int | None = None,
+) -> dict[str, Any]:
     """Move WeChat to a negative off-screen position without activating it.
 
     PrintWindow still captures the window there, and ``activate_wechat`` can
@@ -584,8 +735,24 @@ def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
     module = bot()
     hwnd = hwnd or require_window()
     foreground_before = int(module.user32.GetForegroundWindow() or 0)
+    restore_target = int(restore_to or 0)
+    if not restore_target or restore_target == int(hwnd):
+        restore_target = _foreground_restore_target(module, hwnd)
     before = window_state(hwnd)
-    if before["left"] > -1000 and before["top"] > -1000:
+    bounds = _virtual_screen_bounds()
+    if bounds:
+        vx, vy, vw, vh = bounds
+        park_left = vx + vw + 20
+        park_top = vy + 20
+        within_virtual = (
+            vx <= before["left"] < vx + vw
+            and vy <= before["top"] < vy + vh
+        )
+    else:
+        park_left = -3000
+        park_top = -3000
+        within_virtual = before["left"] > -1000 and before["top"] > -1000
+    if within_virtual:
         try:
             _save_onscreen_rect([
                 before["left"],
@@ -603,20 +770,21 @@ def park_offscreen(hwnd: int | None = None) -> dict[str, Any]:
     module.user32.SetWindowPos(
         hwnd,
         0,
-        -3000,
-        -3000,
+        park_left,
+        park_top,
         width,
         height,
         0x0004 | 0x0010 | 0x0040,  # NOZORDER | NOACTIVATE | SHOWWINDOW
     )
     time.sleep(0.3)
     after = window_state(hwnd)
-    foreground_restored = _restore_user_foreground(module, foreground_before, hwnd)
+    foreground_restored = _restore_user_foreground(module, restore_target, hwnd)
     return {
         "before": before,
         "after": after,
-        "parked": after["left"] <= -1000,
+        "parked": after["offscreen"],
         "foreground_before": foreground_before,
+        "foreground_restore_target": restore_target,
         "foreground_restored": foreground_restored,
     }
 
@@ -634,16 +802,25 @@ def bring_onscreen(
     module = bot()
     hwnd = hwnd or require_window()
     before = window_state(hwnd)
+    previous_foreground = int(module.user32.GetForegroundWindow() or 0)
+    if activate and previous_foreground and previous_foreground != int(hwnd):
+        _remember_user_foreground(hwnd, previous_foreground)
     rect = _saved_onscreen_rect() or [100, 100, 1100, 750]
-    left, top, width, height = rect
-    if width < 400 or height < 300:
-        width, height = 1100, 750
-    if left < 0 or top < 0:
-        left, top = 100, 100
+    left, top, width, height = _fit_rect_to_work_area(rect, _primary_work_area())
     flags = 0x0004 | 0x0010 | 0x0040  # NOZORDER | NOACTIVATE | SHOWWINDOW
+    activated = False
     if activate:
         module.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
         module.user32.SetWindowPos(hwnd, 0, left, top, width, height, 0x0040 | 0x0010)
+        time.sleep(0.1)
+        activate_fn = getattr(module, "activate_wechat", None)
+        if callable(activate_fn):
+            try:
+                activated = bool(activate_fn(hwnd))
+            except Exception:
+                activated = False
+        if not activated:
+            activated = _force_foreground(module, hwnd)
     else:
         module.user32.SetWindowPos(hwnd, 0, left, top, width, height, flags)
     time.sleep(0.3)
@@ -652,8 +829,74 @@ def bring_onscreen(
         "before": before,
         "after": after,
         "onscreen": after["left"] > -1000,
-        "activated": bool(activate and not before["minimized"]),
+        "activated": activated,
+        "previous_foreground": previous_foreground,
     }
+
+
+def _primary_work_area() -> tuple[int, int, int, int]:
+    """Return the primary monitor work area as (left, top, width, height)."""
+    module = bot()
+    rect = wintypes.RECT()
+    SPI_GETWORKAREA = 0x0030
+    try:
+        if module.user32.SystemParametersInfoW(
+            SPI_GETWORKAREA, 0, ctypes.byref(rect), 0
+        ):
+            return (
+                int(rect.left),
+                int(rect.top),
+                int(rect.right - rect.left),
+                int(rect.bottom - rect.top),
+            )
+    except Exception:
+        pass
+    width = int(module.user32.GetSystemMetrics(0) or 1200)
+    height = int(module.user32.GetSystemMetrics(1) or 800)
+    return 0, 0, max(800, width), max(600, height)
+
+
+def _fit_rect_to_work_area(
+    rect: list[int],
+    work_area: tuple[int, int, int, int],
+    default_size: tuple[int, int] = (1200, 800),
+) -> list[int]:
+    """Keep a saved rect usable when monitors/resolutions changed."""
+    left, top, width, height = [int(item) for item in rect]
+    wx, wy, ww, wh = [int(item) for item in work_area]
+    if width < 400 or height < 300:
+        width, height = default_size
+    width = min(max(400, width), max(400, ww))
+    height = min(max(300, height), max(300, wh))
+    overlap_x = max(0, min(left + width, wx + ww) - max(left, wx))
+    overlap_y = max(0, min(top + height, wy + wh) - max(top, wy))
+    if overlap_x >= 100 and overlap_y >= 100:
+        left = max(wx, min(left, wx + ww - width))
+        top = max(wy, min(top, wy + wh - height))
+        return [left, top, width, height]
+    dw = min(default_size[0], ww)
+    dh = min(default_size[1], wh)
+    return [
+        wx + max(0, (ww - dw) // 2),
+        wy + max(0, (wh - dh) // 2),
+        dw,
+        dh,
+    ]
+
+
+def toggle_window(
+    hwnd: int | None = None,
+    *,
+    previous_foreground: int | None = None,
+) -> dict[str, Any]:
+    """Toggle WeChat between off-screen residency and a usable desktop window."""
+    hwnd = hwnd or require_window()
+    state = window_state(hwnd)
+    if state["minimized"] or state["offscreen"] or not state["readable"]:
+        result = bring_onscreen(hwnd, activate=True)
+        return {"action": "onscreen", **result}
+    result = park_offscreen(hwnd, restore_to=previous_foreground)
+    return {"action": "offscreen", **result}
 
 
 def capture(hwnd: int | None = None) -> tuple[Any, WindowInfo]:
@@ -1127,7 +1370,12 @@ def _open_contact_via_ocr(hwnd: int, target: str) -> dict[str, Any]:
 
 
 def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Switch the active chat to ``target``, preferring UIA search."""
+    """Switch the active chat to ``target`` without touching the desktop.
+
+    UIA search calls ``ValuePattern.SetValue``, which can briefly focus WeChat.
+    It is therefore opt-in via ``allow_transient_focus``; the default path only
+    clicks visible sidebar entries with PostMessage.
+    """
     cfg = cfg if cfg is not None else load_config()
     assert_openable(target, cfg)
     hwnd = require_window()
@@ -1147,6 +1395,8 @@ def open_contact(target: str, *, cfg: dict[str, Any] | None = None) -> dict[str,
             "active_title": title,
             "via": "uia",
         }
+    if not cfg.get("allow_transient_focus", False):
+        return _open_contact_via_ocr(hwnd, target)
     try:
         return _open_contact_via_search(hwnd, target, cfg)
     except BackgroundUnavailable:
@@ -1221,11 +1471,13 @@ def set_clipboard_files(paths: list[Path]) -> None:
 
 def _input_draft_lines(img: Any, layout: dict[str, Any]) -> list[str]:
     input_W, input_H = img.size
+    # Scan the text area only. The lower part of input_h holds the icon
+    # toolbar, whose glyphs OCR sometimes misreads as draft text ("UV").
     input_roi = (
         int(layout["chat_start_x"] + 20),
-        int(input_H - layout["input_h"] * 0.35),
+        int(input_H - layout["input_h"] * 0.95),
         int(input_W - 25),
-        int(input_H - layout["input_h"] * 0.12),
+        int(input_H - layout["input_h"] * 0.52),
     )
     lines = [
         str(text).strip()
@@ -1281,6 +1533,18 @@ def _input_draft_via_clipboard(module: Any) -> str:
     return copied
 
 
+def _ensure_uia(auto: Any) -> None:
+    global _UIA_READY
+    if _UIA_READY:
+        return
+    try:
+        auto.InitializeUIAutomationInCurrentThread()
+        auto.SetGlobalSearchTimeout(1.0)
+        _UIA_READY = True
+    except Exception:
+        pass
+
+
 def _uia_input_control(hwnd: int) -> tuple[Any, Any]:
     """Find the native UIA edit control for the WeChat input box."""
     try:
@@ -1290,9 +1554,10 @@ def _uia_input_control(hwnd: int) -> tuple[Any, Any]:
             "uiautomation is not installed; background sending is unavailable."
         ) from exc
     try:
+        _ensure_uia(auto)
         window = auto.ControlFromHandle(hwnd)
         edit = auto.EditControl(searchFromControl=window, AutomationId="chat_input_field")
-        if not edit.Exists(0, 0):
+        if not edit.Exists(1.0, 0.1):
             raise BackgroundUnavailable("WeChat chat_input_field was not found by UIA.")
         return auto, edit
     except BackgroundUnavailable:
@@ -1657,7 +1922,12 @@ def _send_text_background(
 
 
 @contextmanager
-def temporary_offscreen(hwnd: int | None = None, *, restore: bool = False, reason: str = "send"):
+def temporary_offscreen(
+    hwnd: int | None = None,
+    *,
+    restore: bool = False,
+    reason: str = "send",
+):
     """Park WeChat during a write and restore the user's original window state.
 
     ``restore`` is kept for backward compatibility but no longer parks the
@@ -1691,16 +1961,15 @@ def temporary_offscreen(hwnd: int | None = None, *, restore: bool = False, reaso
     finally:
         error: str | None = None
         try:
-            if was_offscreen:
+            if was_minimized:
+                info["window_restored"] = True
+                info["window_restore_target"] = "minimized"
+            elif was_offscreen:
                 state = window_state(hwnd)
                 if not state["offscreen"]:
                     park_offscreen(hwnd)
                 info["window_restored"] = True
                 info["window_restore_target"] = "offscreen"
-            elif was_minimized:
-                bot().user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE, no activation
-                info["window_restored"] = True
-                info["window_restore_target"] = "minimized"
             else:
                 result = bring_onscreen(hwnd, activate=False)
                 info["window_restored"] = bool(result.get("onscreen")) or bool(result.get("after", {}).get("readable"))
@@ -1791,7 +2060,8 @@ def send_text(
                 hint = getattr(exc, "hint", None) or (
                     "Background text sending is unavailable. The CLI did not focus WeChat or move "
                     "your mouse. Check the active chat and input box, then retry; pass "
-                    "--foreground only if you explicitly accept a brief focus change."
+                    "--foreground only if you explicitly accept a brief focus change and "
+                    "have set allow_foreground_send=true in wechat_config_dev.json."
                 )
                 error = BackgroundUnavailable(str(exc), hint=hint)
                 error.__cause__ = exc
@@ -1826,6 +2096,11 @@ def _send_text_locked(
         raise BackgroundUnavailable(
             "Foreground text fallback is disabled unless --foreground is passed.",
             hint="No focus change was attempted. Retry with --foreground only when acceptable.",
+        )
+    if not cfg.get("allow_foreground_send", False):
+        raise SendFailed(
+            "Foreground text send is disabled. Set allow_foreground_send=true in "
+            "wechat_config_dev.json only if you accept WeChat taking focus."
         )
 
     hwnd = require_window()
@@ -1972,7 +2247,7 @@ def _send_text_locked(
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
 
 
-def send_attachment(
+def _send_attachment_locked(
     target: str,
     paths: list[str | Path],
     *,
@@ -1997,7 +2272,7 @@ def send_attachment(
             hint=(
                 "The CLI did not focus WeChat or move your mouse. The attachment remains unsent. "
                 "Use send text for background-safe writes, or explicitly opt in with "
-                "--foreground when a brief focus change is acceptable."
+                "--foreground plus allow_foreground_send=true when a brief focus change is acceptable."
             ),
         )
 
@@ -2079,12 +2354,6 @@ def send_attachment(
                 "The WeChat input box already contains text; refusing to append. "
                 f"Detected: {' | '.join(draft_lines)[:120]}"
             )
-        clipboard_draft = _input_draft_via_clipboard(module)
-        if clipboard_draft:
-            raise SendFailed(
-                "The WeChat input box already contains text (clipboard check); refusing to append. "
-                f"Detected: {clipboard_draft[:120]}"
-            )
 
         set_clipboard_files(resolved)
         module.user32.keybd_event(0x11, 0, 0, 0)
@@ -2093,11 +2362,16 @@ def send_attachment(
         module.user32.keybd_event(0x56, 0, 0x0002, 0)
         module.user32.keybd_event(0x11, 0, 0x0002, 0)
         time.sleep(1.2)
-        if module.user32.GetForegroundWindow() != hwnd:
-            raise SendFailed("Focus was lost after pasting the attachment; Enter was not pressed.")
-        module.user32.keybd_event(0x0D, 0, 0, 0)
-        time.sleep(0.02)
-        module.user32.keybd_event(0x0D, 0, 0x0002, 0)
+        focus_after_paste = int(module.user32.GetForegroundWindow() or 0)
+        # The off-screen window may lose foreground during the paste delay.
+        # PostMessage Enter still targets WeChat and is a no-op on an empty box.
+        typed_text = _input_text_now(hwnd)
+        if typed_text.strip():
+            raise SendFailed(
+                "The input box contains user-typed text; refusing to press Enter. "
+                "The attachment was left unsent as a draft; clear it manually."
+            )
+        _post_enter(hwnd)
         time.sleep(0.04)
     finally:
         try:
@@ -2120,8 +2394,276 @@ def send_attachment(
         "active_title": title,
         "files": [str(path) for path in resolved],
         "started_at": started_at,
+        "focus_after_paste": focus_after_paste,
+        "attachment_only": True,
+        "text_check": "empty",
         "foreground_restored": foreground_restored,
     }
+
+
+def _active_title_any(hwnd: int) -> str:
+    for _attempt in range(3):
+        try:
+            _auto, edit = _uia_input_control(hwnd)
+            return str(edit.Name or "").strip()
+        except BackgroundUnavailable:
+            time.sleep(0.2)
+    img, _info = capture(hwnd)
+    layout = layout_of(img)
+    return active_title(img, layout, rois_of(layout))
+
+
+def _input_is_empty(hwnd: int) -> bool:
+    try:
+        _auto, edit = _uia_input_control(hwnd)
+        if str(edit.GetValuePattern().Value or "").strip():
+            return False
+    except BackgroundUnavailable:
+        pass
+    img, _info = capture(hwnd)
+    layout = layout_of(img)
+    return not _input_draft_lines(img, layout)
+
+
+def _input_text_now(hwnd: int) -> str:
+    try:
+        _auto, edit = _uia_input_control(hwnd)
+        return str(edit.GetValuePattern().Value or "")
+    except BackgroundUnavailable:
+        img, _info = capture(hwnd)
+        layout = layout_of(img)
+        return "\n".join(_input_draft_lines(img, layout))
+
+
+def _find_file_dialog(main_hwnd: int, timeout: float = 3.0) -> int | None:
+    module = bot()
+    pid = wintypes.DWORD()
+    module.user32.GetWindowThreadProcessId(main_hwnd, ctypes.byref(pid))
+    target_pid = int(pid.value)
+    deadline = time.time() + max(0.2, timeout)
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_proc(hwnd: int, _lparam: int) -> bool:
+        current = wintypes.DWORD()
+        module.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(current))
+        if int(current.value) != target_pid:
+            return True
+        class_name = ctypes.create_unicode_buffer(256)
+        module.user32.GetClassNameW(hwnd, class_name, 256)
+        if class_name.value != "#32770":
+            return True
+        length = int(module.user32.GetWindowTextLengthW(hwnd))
+        title = ctypes.create_unicode_buffer(length + 1)
+        module.user32.GetWindowTextW(hwnd, title, length + 1)
+        if title.value.strip() == "选择文件":
+            found.append(int(hwnd))
+            return False
+        return True
+
+    while time.time() < deadline:
+        found.clear()
+        module.user32.EnumWindows(enum_proc, 0)
+        if found:
+            return found[0]
+        time.sleep(0.05)
+    return None
+
+
+def _open_file_dialog(main_hwnd: int) -> int:
+    module = bot()
+    click_x = click_y = None
+    try:
+        import uiautomation as auto
+
+        _ensure_uia(auto)
+        button = auto.ButtonControl(
+            searchFromControl=auto.ControlFromHandle(main_hwnd),
+            Name="发送文件",
+        )
+        if button.Exists(1.0, 0.1):
+            click_x, click_y = _uia_input_client_point(main_hwnd, button)
+    except Exception:
+        click_x = click_y = None
+    if click_x is None or click_y is None:
+        img, _info = capture(main_hwnd)
+        layout = layout_of(img)
+        click_x = int(
+            layout["chat_start_x"]
+            + 0.09 * (layout["total_w_px"] - layout["chat_start_x"])
+        )
+        click_y = int(layout["total_h_px"] - 55)
+    module.post_click_client_point(main_hwnd, click_x, click_y)
+    dialog = _find_file_dialog(main_hwnd)
+    if not dialog:
+        raise BackgroundUnavailable(
+            "WeChat file dialog did not appear; the attachment was not sent."
+        )
+    module.user32.SetWindowPos(
+        dialog,
+        0,
+        -3000,
+        -3000,
+        960,
+        576,
+        0x0004 | 0x0010,
+    )
+    return dialog
+
+
+def _attach_one_via_dialog(main_hwnd: int, path: Path) -> None:
+    module = bot()
+    foreground_before = int(module.user32.GetForegroundWindow() or 0)
+    dialog = _open_file_dialog(main_hwnd)
+    try:
+        _restore_foreground_if_wechat(module, foreground_before, main_hwnd)
+        import uiautomation as auto
+
+        _ensure_uia(auto)
+        root = auto.ControlFromHandle(dialog)
+        edit = auto.EditControl(searchFromControl=root, AutomationId="1148")
+        if not edit.Exists(1.0, 0.1):
+            raise BackgroundUnavailable(
+                "WeChat file dialog filename field was not found."
+            )
+        edit.GetValuePattern().SetValue(str(path))
+        time.sleep(0.2)
+        _restore_foreground_if_wechat(module, foreground_before, main_hwnd)
+        open_button = auto.ButtonControl(searchFromControl=root, Name="打开(O)")
+        if not open_button.Exists(1.0, 0.1):
+            raise BackgroundUnavailable(
+                "WeChat file dialog open button was not found."
+            )
+        open_button.GetInvokePattern().Invoke()
+        deadline = time.time() + 3.0
+        while time.time() < deadline and module.user32.IsWindow(dialog):
+            time.sleep(0.05)
+        if module.user32.IsWindow(dialog):
+            module.user32.PostMessageW(dialog, 0x0010, 0, 0)
+            raise BackgroundUnavailable(
+                "WeChat file dialog did not close after selecting the file."
+            )
+    finally:
+        _restore_foreground_if_wechat(module, foreground_before, main_hwnd)
+    time.sleep(0.4)
+    _restore_foreground_if_wechat(module, foreground_before, main_hwnd)
+
+
+def _send_attachment_via_dialog(
+    target: str,
+    paths: list[str | Path],
+    *,
+    dry_run: bool = False,
+    cfg: dict[str, Any] | None = None,
+    allow_non_whitelist: bool = False,
+) -> dict[str, Any]:
+    """Attach files through WeChat's file dialog without showing the main window."""
+    module = bot()
+    cfg = cfg if cfg is not None else load_config()
+    assert_sendable(target, cfg, allow_non_whitelist=allow_non_whitelist)
+    user_foreground = int(module.user32.GetForegroundWindow() or 0)
+    resolved = [Path(path).expanduser().resolve() for path in paths]
+    if not resolved:
+        raise SendFailed("No attachment paths were provided.")
+    missing = [str(path) for path in resolved if not path.is_file()]
+    if missing:
+        raise SendFailed(f"Attachment not found: {missing[0]}")
+    hwnd = require_window()
+    if not dry_run:
+        state = window_state(hwnd)
+        if state["minimized"] or not state["offscreen"] or state["left"] < 0:
+            park_offscreen(hwnd)
+    title = _active_title_any(hwnd)
+    if is_group_strict(title):
+        raise TargetMismatch(f"Active chat '{title}' is a group; refusing to send.")
+    if not verify_target(title, target):
+        if dry_run:
+            return {
+                "dry_run": True,
+                "would_switch": True,
+                "would_send_files": [str(path) for path in resolved],
+                "active_title": title,
+                "hidden_dialog": True,
+            }
+        open_contact(target, cfg=cfg)
+        title = _active_title_any(hwnd)
+        if not verify_target(title, target):
+            raise TargetMismatch(
+                f"Active chat is '{title or 'unknown'}', not '{target}'."
+            )
+    if dry_run:
+        return {
+            "dry_run": True,
+            "would_switch": False,
+            "would_send_files": [str(path) for path in resolved],
+            "active_title": title,
+            "hidden_dialog": True,
+        }
+    if not _input_is_empty(hwnd):
+        raise SendFailed(
+            "The WeChat input box already contains content; refusing to append."
+        )
+    started_at = int(time.time())
+    for path in resolved:
+        _attach_one_via_dialog(hwnd, path)
+    _restore_foreground_if_wechat(module, user_foreground, hwnd)
+    typed_text = _input_text_now(hwnd)
+    if typed_text.strip():
+        raise SendFailed(
+            "The input box contains user-typed text; refusing to press Enter. "
+            "The attachment was left unsent as a draft; clear it manually."
+        )
+    _post_enter(hwnd)
+    time.sleep(0.3)
+    _restore_foreground_if_wechat(module, user_foreground, hwnd)
+    return {
+        "sent": True,
+        "verified": None,
+        "verification": "pending_db",
+        "retryable": False,
+        "target": target,
+        "active_title": title,
+        "files": [str(path) for path in resolved],
+        "started_at": started_at,
+        "hidden_dialog": True,
+        "attachment_only": True,
+        "text_check": "empty",
+        "foreground_restored": True,
+    }
+
+
+def send_attachment(
+    target: str,
+    paths: list[str | Path],
+    *,
+    dry_run: bool = False,
+    cfg: dict[str, Any] | None = None,
+    allow_non_whitelist: bool = False,
+    foreground: bool = False,
+) -> dict[str, Any]:
+    """Send attachments without parking or showing the WeChat window."""
+    cfg = cfg if cfg is not None else load_config()
+    if foreground:
+        if not dry_run and not cfg.get("allow_foreground_send", False):
+            raise SendFailed(
+                "Foreground attachment send is disabled. Set allow_foreground_send=true "
+                "in wechat_config_dev.json only if you accept WeChat taking focus."
+            )
+        return _send_attachment_locked(
+            target,
+            paths,
+            dry_run=dry_run,
+            cfg=cfg,
+            allow_non_whitelist=allow_non_whitelist,
+            foreground=True,
+        )
+    return _send_attachment_via_dialog(
+        target,
+        paths,
+        dry_run=dry_run,
+        cfg=cfg,
+        allow_non_whitelist=allow_non_whitelist,
+    )
 
 
 def send_file(

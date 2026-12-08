@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import shlex
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -499,6 +502,35 @@ def app_onscreen(ctx: click.Context) -> None:
     )
 
 
+@app_group.command("toggle")
+@click.pass_context
+def app_toggle(ctx: click.Context) -> None:
+    """Toggle WeChat between off-screen residency and a usable window."""
+    if _root_dry_run(ctx):
+        _run(
+            ctx,
+            "app.toggle",
+            lambda: {"dry_run": True, "would_toggle": True},
+            lambda data: ["dry-run: window not moved"],
+        )
+        return
+    _run(
+        ctx,
+        "app.toggle",
+        lambda: backend.toggle_window(),
+        lambda data: [
+            f"action: {data.get('action')}",
+            f"position: {_get(_get(data, 'after', {}), 'left')},{_get(_get(data, 'after', {}), 'top')}",
+            f"size: {_get(_get(data, 'after', {}), 'width')}x{_get(_get(data, 'after', {}), 'height')}",
+            (
+                f"activated: {_get(data, 'activated')}"
+                if data.get("action") == "onscreen"
+                else f"foreground_restored: {_get(data, 'foreground_restored')}"
+            ),
+        ],
+    )
+
+
 @app_group.command("capture")
 @click.option(
     "-o",
@@ -583,6 +615,149 @@ def app_doctor(ctx: click.Context) -> None:
         raise SystemExit(3)
 
 
+def _hotkey_state_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    return Path(base) / "cli-anything-wechat"
+
+
+def _hotkey_pid() -> int | None:
+    try:
+        data = json.loads(
+            (_hotkey_state_dir() / "hotkey.pid").read_text(encoding="utf-8")
+        )
+        pid = int(data.get("pid") or 0)
+        return pid or None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return bool(ok and code.value == 259)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@cli.group("hotkey")
+def hotkey_group() -> None:
+    """Manage the global Ctrl+Shift+J toggle daemon."""
+
+
+@hotkey_group.command("start")
+@click.pass_context
+def hotkey_start(ctx: click.Context) -> None:
+    """Start the background hotkey daemon."""
+    if _root_dry_run(ctx):
+        _run(
+            ctx,
+            "hotkey.start",
+            lambda: {"dry_run": True, "would_start": True},
+            lambda data: ["dry-run: daemon not started"],
+        )
+        return
+    pid = _hotkey_pid()
+    if _pid_alive(pid):
+        _run(
+            ctx,
+            "hotkey.start",
+            lambda: {"running": True, "pid": pid, "already_running": True},
+            lambda data: [f"already running: pid={data.get('pid')}"],
+        )
+        return
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    executable = str(pythonw if pythonw.is_file() else sys.executable)
+    subprocess.Popen(
+        [executable, "-m", "cli_anything.wechat.hotkey"],
+        cwd=str(backend.upstream_home()),
+        creationflags=0x08000000,
+        close_fds=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.8)
+    new_pid = _hotkey_pid()
+    running = _pid_alive(new_pid)
+    if not running:
+        raise backend.SendFailed(
+            "Hotkey daemon did not start; check "
+            f"{_hotkey_state_dir() / 'hotkey.log'}"
+        )
+    _run(
+        ctx,
+        "hotkey.start",
+        lambda: {"running": True, "pid": new_pid},
+        lambda data: [f"started: pid={data.get('pid')} hotkey=Ctrl+Shift+J"],
+    )
+
+
+@hotkey_group.command("status")
+@click.pass_context
+def hotkey_status(ctx: click.Context) -> None:
+    """Report whether the hotkey daemon is running."""
+    pid = _hotkey_pid()
+    _run(
+        ctx,
+        "hotkey.status",
+        lambda: {"running": _pid_alive(pid), "pid": pid},
+        lambda data: [
+            f"running: {data.get('running')}",
+            f"pid: {data.get('pid')}",
+            "hotkey: Ctrl+Shift+J",
+        ],
+    )
+
+
+@hotkey_group.command("stop")
+@click.pass_context
+def hotkey_stop(ctx: click.Context) -> None:
+    """Stop the hotkey daemon."""
+    pid = _hotkey_pid()
+    if pid and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        time.sleep(0.4)
+    _run(
+        ctx,
+        "hotkey.stop",
+        lambda: {"running": _pid_alive(pid), "pid": pid},
+        lambda data: [
+            f"running: {data.get('running')}",
+            f"pid: {data.get('pid')}",
+        ],
+    )
+
+
+@hotkey_group.command("log")
+@click.option("--lines", default=20, type=int, help="Number of trailing lines.")
+@click.pass_context
+def hotkey_log(ctx: click.Context, lines: int) -> None:
+    """Show the trailing hotkey daemon log."""
+    path = _hotkey_state_dir() / "hotkey.log"
+    try:
+        text = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        text = []
+    tail = text[-max(1, int(lines)) :]
+    _run(
+        ctx,
+        "hotkey.log",
+        lambda: {"path": str(path), "lines": tail},
+        lambda data: list(data.get("lines") or []),
+    )
+
+
 @cli.group("state")
 def state_group() -> None:
     """Read the current chat, layout, and pending state."""
@@ -659,7 +834,7 @@ def contacts_list(ctx: click.Context) -> None:
 @click.argument("name")
 @click.pass_context
 def contacts_open(ctx: click.Context, name: str) -> None:
-    """Switch to a conversation and verify the header."""
+    """Switch via OCR sidebar by default; UIA search needs allow_transient_focus=true."""
     if _root_dry_run(ctx):
         _run(
             ctx,
@@ -725,7 +900,7 @@ def send_group() -> None:
 @click.option(
     "--foreground",
     is_flag=True,
-    help="Allow a fallback to the legacy foreground path if background text fails; does not force foreground.",
+    help="Opt-in foreground fallback; also requires allow_foreground_send=true in config.",
 )
 @click.pass_context
 def send_text(
@@ -774,7 +949,7 @@ def send_text(
 @click.option(
     "--foreground",
     is_flag=True,
-    help="Required for real attachment sends; briefly focuses WeChat and restores the previous foreground window.",
+    help="Use the legacy foreground paste path instead of the hidden file dialog; also requires allow_foreground_send=true.",
 )
 @click.pass_context
 def send_file(
@@ -824,7 +999,7 @@ def send_file(
 @click.option(
     "--foreground",
     is_flag=True,
-    help="Required for real attachment sends; briefly focuses WeChat and restores the previous foreground window.",
+    help="Use the legacy foreground paste path instead of the hidden file dialog; also requires allow_foreground_send=true.",
 )
 @click.pass_context
 def send_image(

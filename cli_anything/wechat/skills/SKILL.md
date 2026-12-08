@@ -24,19 +24,23 @@ strict safety gates for agent use.
 | --- | --- |
 | `app status` | Window presence, hwnd, version, size |
 | `app restore` | Restore a minimized/off-screen window and return focus to the previous window |
+| `app offscreen` | Park WeChat just outside the right edge of all monitors and return focus |
+| `app onscreen` | Restore to the saved rect, clamp to the primary work area, and activate |
+| `app toggle` | Toggle off-screen residency and a usable on-screen window; global hotkey `Ctrl+Shift+J` |
+| `hotkey start/status/stop/log` | Manage the background `Ctrl+Shift+J` daemon; Startup shortcut is installed |
 | `app capture -o PATH` | Save a PNG and return path/width/height/sha256 |
 | `app doctor` | Window, capture, layout, OCR, config, API key, KB checks |
 | `state snapshot` | Active title, layout, bubbles, pending, contacts, warning |
 | `state layout` | Calibrated layout numbers only |
 | `state active` | Active title and whitelist hit |
 | `contacts list` | Sidebar names, y positions, red badges |
-| `contacts open NAME` | Switch via UIA search first, verify chat_input_field; OCR sidebar is fallback |
+| `contacts open NAME` | Default: OCR sidebar + PostMessage. UIA search is opt-in via `allow_transient_focus=true` |
 | `messages list --limit N` | Recent bubbles with `role` of `me` or `them` |
 | `messages pending` | Incoming messages after the last outgoing bubble |
 | `send text -t NAME --text TEXT` | Strict check, send, green-bubble verification |
 | `send text ... --dry-run` | Validate and return `would_send` only |
-| `send file -t NAME --path FILE [--foreground]` | CF_HDROP attachment; `--foreground` is required for a real send and restores the previous foreground window |
-| `send image -t NAME --path IMG [--foreground]` | Same as file send; accepts `kind=image` or a filename-matched `kind=file` receipt |
+| `send file -t NAME --path FILE [--foreground]` | Default uses the hidden file dialog; main window stays off-screen. `--foreground` is the legacy path and needs `allow_foreground_send=true` |
+| `send image -t NAME --path IMG [--foreground]` | Same hidden-dialog default; accepts a filename-matched `kind=file` image receipt |
 | `reply draft -t NAME [--text TEXT] [--allow-non-whitelist]` | Generate a draft; never send |
 | `reply auto -t NAME [--allow-non-whitelist]` | Read pending, generate, send |
 | `kb list` | List indexed documents |
@@ -84,20 +88,16 @@ Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
 1. Run `app doctor` or `app status` first; stop if WeChat is not running.
    Default sends do not move, park, or activate WeChat; `--dry-run` does not
    change the window either. `--offscreen` is an explicit compatibility path
-   that parks it at `-3000,-3000` and returns focus to the previous window; use
+   that parks it outside the right edge of all monitors and returns focus; use
    `app onscreen` or `--restore` only when the user wants to see WeChat. `app
    restore` also returns focus to the previous window.
    `cli_default_offscreen=true` does not auto-park `send`/`reply`; only an
    explicit `--offscreen` does.
-   Contact switching uses the main UIA search button + independent search popup
-   (found by pid/title/size), `ValuePattern.SetValue`, an exact-name result
-   `ListItem`, and a PostMessage click. The path itself does not activate or
-   park WeChat, but the search popup may briefly bring WeChat forward;
-   `open_contact` restores the previous foreground in `finally`, and `send text`
-   has the same outer fallback plus a second check after database verification.
-   It never steals focus back if the user switched to another process. The OCR
-   sidebar path is only a fallback when UIA/search is unavailable; no exact
-   search result is a hard `target_mismatch`.
+   Contact switching defaults to the OCR sidebar + PostMessage and never
+   activates WeChat. UIA search uses `ValuePattern.SetValue`, which can briefly
+   focus WeChat; it is opt-in via `allow_transient_focus=true` and is never the
+   default. When enabled it restores the previous foreground in `finally` and
+   never steals focus back if the user switched to another process.
    Foreground restoration uses AttachThreadInput + SetForegroundWindow when
    needed; it never moves the mouse.
 2. For history, exact timestamps, group senders, images, or files, use
@@ -112,14 +112,16 @@ Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
    names from `contacts list`, and keep the contact in the whitelist.
    For a one-off send outside the whitelist, pass `--allow-non-whitelist`;
    group and blacklist checks still apply.
-   Background text sends record the foreground window and restore it if WeChat
-   takes focus (`foreground_restored` in the result). They re-read the current
-   foreground first and do not steal it back if the user moved away. UIA
-   infrastructure failures fail immediately without switching chats; only a
-   real title mismatch triggers `open_contact`. Background failures do not
-   activate WeChat or move the mouse; `send text --foreground` only allows a
-   fallback and does not force foreground. File/image real sends require
-   `--foreground` because CF_HDROP paste still uses the foreground input path.
+   Default text sends never unminimize, park, show, or activate WeChat. If the
+   window is minimized/offscreen and UIA cannot find `chat_input_field`, the
+   CLI fails closed instead of moving the window. Background sends record the
+   foreground window and restore it if WeChat takes focus
+   (`foreground_restored`); they never steal it back if the user moved away.
+   File/image sends default to the hidden file dialog: the main window is
+   parked outside all monitors, the dialog is moved off-screen immediately,
+   and UIA fills the path. The main window never comes to the desktop.
+   `--foreground` is the legacy clipboard path and requires
+   `allow_foreground_send=true` in `wechat_config_dev.json`.
 7. Treat `target_mismatch` as a hard stop. Do not retry with a prefix or a
    guessed name.
 8. For KB deletion, pass the document id from `kb list`; never delete files
@@ -142,9 +144,15 @@ Error codes are fixed: `wechat_not_found`, `wechat_not_readable`,
 - Group chats and blacklisted targets are refused.
 - Header is re-read immediately before sending.
 - `--dry-run` performs no send, switch, daemon action, or config write.
-- Before pasting, the CLI reads the input box through Ctrl+A/Ctrl+C and aborts
-  if a draft exists, so automated text is never appended to the user's draft.
-- File/image sends use CF_HDROP and are verified by polling the local database.
+- Before writing, the CLI checks the input box via UIA/OCR; the legacy text
+  path also uses Ctrl+A/Ctrl+C and aborts if a draft exists, so automated text
+  is never appended to the user's draft.
+- Immediately before pressing Enter for an attachment, it re-reads the input;
+  any user text aborts the send and Enter is not pressed.
+  Successful attachment results report `attachment_only=true` and
+  `text_check=empty`.
+- File/image sends default to the hidden file dialog; the legacy `--foreground`
+  path uses CF_HDROP. Both are verified by polling the local database.
   Images accept `kind=image` or a filename-matched `kind=file` whose `file_ext`
   is an image extension. Only outgoing messages count (`sender == "我"` or
   `sender_username == payload["account"]`). `verified=false` means check

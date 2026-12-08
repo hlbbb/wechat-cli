@@ -89,12 +89,21 @@ agent-harness/
 
 | 命令 | 说明 |
 | --- | --- |
-| `app status` | 是否安装/运行、hwnd、版本、窗口矩形、`readable`（最小化/离屏时为 false） |
+| `app status` | 是否安装/运行、hwnd、版本、窗口矩形、`readable`（最小化时为 false；右侧离屏停靠仍可为 true） |
 | `app restore` | 把最小化或离屏的微信窗口恢复到可 OCR 的尺寸与位置，并把前台焦点还给调用前的窗口 |
-| `app offscreen` | 把微信停到 `-3000,-3000`，不占桌面；OCR/发送仍可用 |
-| `app onscreen` | 把离屏微信恢复到保存的桌面位置 |
+| `app offscreen` | 把微信停到所有显示器右侧外，不占桌面；OCR/发送仍可用 |
+| `app onscreen` | 把离屏微信恢复到保存的桌面位置并激活；位置失效时自动居中主屏 |
+| `app toggle` | 离屏 ↔ 可用窗口；全局热键 `Ctrl+Shift+J` 由后台守护进程提供 |
+| `hotkey start/status/stop/log` | 管理全局热键守护进程；开机启动快捷方式已放到 Startup 目录 |
 | `app capture -o PATH` | 抓一张窗口图落盘，返回 `path/width/height/sha256` |
 | `app doctor` | 逐项自检：窗口、抓图、布局、OCR、配置、API Key、知识库；`ok` 只表示核心诊断通过，不授予发送权限；`ready_for_send` 还要求 API Key，`ready_for_reply` 还要求知识库可用；核心检查失败时 exit 3，缺 Key 时仍 exit 0 但两个 ready 字段为 false |
+
+`app toggle` 会记住切换前的用户前台窗口：从离屏恢复时保存它，再隐藏时把焦点还给
+它。窗口矩形会按当前主屏工作区校正，避免换显示器后恢复到不可见位置。
+当前热键为 `Ctrl+Shift+J`，由
+`cli_anything.wechat.hotkey` 守护进程注册，日志在
+`%LOCALAPPDATA%\cli-anything-wechat\hotkey.log`。桌面快捷方式仍可双击切换，
+但不再自己占用热键。
 
 ### state
 
@@ -109,7 +118,7 @@ agent-harness/
 | 命令 | 说明 |
 | --- | --- |
 | `contacts list` | 侧栏会话列表（名字、y 坐标、是否有红点） |
-| `contacts open NAME` | 优先 UIA 搜索定位联系人，失败才回退 OCR 侧栏；切换后复核 `chat_input_field`/顶栏 |
+| `contacts open NAME` | 默认 OCR 侧栏 + PostMessage；UIA 搜索需 `allow_transient_focus=true` 显式开启 |
 | `messages list --limit N` | 最近 N 条气泡（`role: me|them`、text、y） |
 | `messages pending` | 只返回待回复的对方消息 |
 
@@ -119,10 +128,10 @@ agent-harness/
 | --- | --- |
 | `send text -t NAME --text TEXT` | 发送前严格校验顶栏 == NAME，再发送并做绿底验收 |
 | `send text -t NAME --text TEXT --dry-run` | 只做校验，返回 `would_send` |
-| `send file -t NAME --path FILE` | CF_HDROP 粘贴文件，Enter 发送，轮询本地库确认文件消息 |
-| `send image -t NAME --path IMG [--path ...]` | 同上，支持多张图片；按 `kind=image` 或文件名命中且 `file_ext` 为图片扩展名的 `kind=file` 验证 |
+| `send file -t NAME --path FILE` | 默认走隐藏文件对话框，主窗口保持离屏；`--foreground` 才是旧前台路径 |
+| `send image -t NAME --path IMG [--path ...]` | 同上；按 `kind=image` 或文件名命中且 `file_ext` 为图片扩展名的 `kind=file` 验证 |
 | `--allow-non-whitelist` | 显式允许白名单外的一次性发送；群聊/黑名单仍拒绝 |
-| `--foreground` | 文本仅允许后台失败后回退，不强制前台；文件/图片真实发送必须显式传入 |
+| `--foreground` | 仅显式接受焦点变化时使用；文本回退和附件真实发送都还需 `allow_foreground_send=true` |
 | `reply draft -t NAME [--text TEXT] [--allow-non-whitelist]` | 只调 AI 生成草稿，不发送 |
 | `reply auto -t NAME [--allow-non-whitelist]` | 读未读 → AI 生成 → 发送，一条命令完成 |
 
@@ -140,23 +149,39 @@ agent-harness/
 `db_unavailable`（exit 4），不会把空结果当成成功。
 
 窗口类命令默认**不移动微信**，用户可以把微信放在桌面正常对话；
-需要后台运行时显式传 `--offscreen` 停到 `-3000,-3000`，需要看微信时用
+需要后台运行时显式传 `--offscreen` 停到所有显示器右侧外，需要看微信时用
 `--restore` 或 `app onscreen`。`config init --force` 会先把旧配置改名为
 `wechat_config_dev.json.bak-<timestamp>`，不会静默覆盖。
 
-默认发送路径**不移动、不停靠、不激活**微信：`send text` 使用 UIA +
-PostMessage 后台写入；发送前后记录 `GetForegroundWindow()`，若微信抢到前台会
-立即把焦点还给原窗口，并在结果中返回 `foreground_restored`。归还前会再读一次
-当前前台：若用户已经切到别的窗口，就不再抢回。UIA 基础设施失败（未安装或找不到
-控件）直接失败，不会为了“修标题”去切会话；只有控件存在但标题不匹配时才
-`open_contact`。后台文本失败时 CLI 直接返回 `background_unavailable`，不会自动
-抢焦点或移动鼠标；`send text --foreground` 只是允许失败后回退到前台路径，不强制
-前台。文件/图片真实发送仍依赖前台剪贴板粘贴，必须显式传 `--foreground`，发送
-结束同样归还原前台。
+默认发送路径**不移动、不显示、不停靠、不激活**微信：`send text` 使用 UIA +
+PostMessage 后台写入。微信最小化或 UIA 读不到 `chat_input_field` 时直接返回
+`background_unavailable`，**不会自动恢复/最小化/移动窗口**。发送前后记录
+`GetForegroundWindow()`，若微信抢到前台会立即把焦点还给原窗口，并在结果中返回
+`foreground_restored`；归还前会再读一次当前前台，若用户已切到别的窗口就不再抢回。
+UIA 基础设施失败（未安装或找不到控件）同样直接失败，不会为了“修标题”去切会话；
+只有控件存在但标题不匹配时才 `open_contact`。`send text --foreground` 只是允许
+失败后回退到前台路径，且还必须设置 `allow_foreground_send=true`。
+文件/图片默认走隐藏文件对话框：主窗口自动停到所有显示器右侧外，点击“发送文件”
+后把文件对话框立即移到屏幕外，用 UIA 填路径并点“打开”，最后 PostMessage 回车发送；
+主窗口全程不上桌面。只有显式 `--foreground` **和** `allow_foreground_send=true`
+才走旧的前台剪贴板粘贴路径。
+附件发送前检查输入框为空；附件后、按 Enter 前再次读取 UIA/OCR，只要出现任何
+用户输入文字就返回 `send_failed`，不按 Enter，附件留作草稿。
+成功结果带 `attachment_only=true`、`text_check=empty`；失败时不会按 Enter。
 `temporary_offscreen()` 作为显式离屏兼容 API 保留，进入时记录前台窗口，退出
 恢复窗口状态和原前台；显式 `--offscreen` 使用的 `park_offscreen()` 也会在移动
 窗口后归还原前台。`--dry-run` 不改窗口；`cli_default_offscreen=true` 也不会再
 自动给 `send`/`reply` 停靠窗口，只有显式 `--offscreen` 会停靠。
+
+严格无感模式的两个配置门禁默认都是关闭的：
+
+- `allow_foreground_send`：允许 `--foreground` 走前台剪贴板/键盘路径；关闭时
+  `--foreground` 本身不足以真实发送附件或回退文本。
+- `allow_transient_focus`：允许 `contacts open` 使用 UIA 搜索；该路径的
+  `ValuePattern.SetValue` 可能短暂聚焦微信，关闭时只用 OCR 侧栏 + PostMessage。
+
+需要时用 `cli-anything-wechat config set allow_foreground_send true` 或
+`config set allow_transient_focus true` 显式开启；不要让 agent 默认打开。
 
 `capture()` 对 PrintWindow 空图/全黑图做 3 次短重试（每次间隔 0.1s），降低瞬时
 `wechat_not_found`；三次仍空或仍黑时明确返回未捕获，不会假装发送成功。
@@ -165,9 +190,11 @@ PostMessage 后台写入；发送前后记录 `GetForegroundWindow()`，若微�
 `sender_username == payload["account"]`；对方发来同文本/同名图片不会被当成发送
 成功。
 
-### 联系人切换：UIA 搜索优先
+### 联系人切换：默认 OCR，UIA 搜索显式开启
 
-`contacts open` 和发送前的 `open_contact` 不再依赖截图/OCR 侧栏。流程是：
+默认 `contacts open` 和发送前的 `open_contact` 只用 OCR 侧栏 + PostMessage，
+不打开搜索弹窗、不改变窗口。只有配置 `allow_transient_focus=true` 时才走下面
+的 UIA 搜索路径；该路径可能短暂把微信带到前台，因此不作为默认行为。流程是：
 
 1. 用 `_uia_input_control` 读主窗口 `chat_input_field` 的 Name；已等于目标直接
    返回 `already_active`。

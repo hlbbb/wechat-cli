@@ -110,8 +110,8 @@ def _run_wchat(args: list[str], *, data_dir: str | None, refresh: bool, timeout:
         )
     except FileNotFoundError as exc:
         raise DatabaseUnavailable(
-            "wchat-core-min is not installed. Run: pip install -e "
-            "C:\\Users\\Zyz\\Documents\\projects\\wechat-core-min"
+            "wchat-core-min is not installed. Install it into the same Python "
+            "environment, for example: pip install wchat-core-min"
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise DatabaseError(f"wchat-core timed out after {timeout:.0f}s") from exc

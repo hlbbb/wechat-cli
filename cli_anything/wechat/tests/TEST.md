@@ -22,20 +22,29 @@
   values are redacted.
 - Send dry-run: `send.send_text(..., dry_run=True)` calls only the backend
   preview path and never performs a real send.
-- Window safety: default sends do not call `temporary_offscreen`, `park_offscreen`,
-  or `activate_wechat`; `temporary_offscreen` restores the original on-screen,
-  minimized, or off-screen state and returns focus to the previous window; a
-  failed window restore raises `send_failed`.
+- Window safety: default sends never call `temporary_offscreen`,
+  `park_offscreen`, `ShowWindow`, `bring_onscreen`, or `activate_wechat`, and
+  never unminimize a minimized WeChat. If UIA cannot read the input, the send
+  fails closed.
+- Foreground opt-in: `send text --foreground` and `send file/image --foreground`
+  also require `allow_foreground_send=true` in `wechat_config_dev.json`;
+  without it the CLI raises `send_failed` before touching the window.
+- Contact switching: `open_contact` defaults to OCR sidebar + PostMessage. UIA
+  search (`ValuePattern.SetValue`) is opt-in via `allow_transient_focus=true`
+  because it can briefly focus WeChat.
 - `restore_window` restores a minimized/off-screen window and reports
   `foreground_restored` after returning focus to the previous window.
 - `park_offscreen` (explicit `--offscreen`) also returns focus to the window
   that was foreground before parking.
 - Background send: a failed background text send never calls the legacy
-  foreground fallback unless `--foreground` is explicitly passed; a successful
-  background send restores focus if WeChat takes it.
+  foreground fallback unless `--foreground` is explicitly passed **and**
+  `allow_foreground_send=true`. A successful background send restores focus if
+  WeChat takes it.
 - Attachment sends: `send_attachment` rejects the legacy foreground path by
-  default, so file/image sends cannot silently steal focus; image verification
-  accepts `kind=file` when its text matches the filename sent in this batch.
+  default, so file/image sends cannot silently steal focus. A real attachment
+  send requires both `--foreground` and `allow_foreground_send=true`; image
+  verification accepts `kind=file` when its text matches the filename sent in
+  this batch.
 - Dry-run window state: `send.send_text(..., dry_run=True)` does not enter the
   temporary-offscreen context.
 - Reply: empty pending messages raise an error; draft never sends; auto with
@@ -61,6 +70,44 @@
 - No test may send a real WeChat message.
 - No test may delete a knowledge-base document or a file.
 - E2E tests are skipped when WeChat is not running or the config is missing.
+
+## 2026-12-07 严格无感实测
+
+微信最小化、前台为 `330634` 时：
+
+- 默认 `send text`：exit 1 `background_unavailable`，1.91s；293 次前台采样微信 0 次，窗口矩形不变。
+- 默认 `send file`：exit 1 `background_unavailable`，0.60s；未读取/移动窗口。
+- 仅传 `--foreground`（未开 `allow_foreground_send`）：`send text`/`send file` 均 exit 1 `send_failed`，0.60s/0.13s；123 次采样微信 0 次前台，窗口仍最小化。
+- 结论：默认路径和“只传 `--foreground`”都不会弹窗、抢焦点或移动窗口；真实成功发送需先手动恢复微信。
+
+### 热键守护进程
+
+- `hotkey start` 返回 `running=true`、pid `5724`；`Ctrl+Shift+J` 被守护进程注册（`RegisterHotKey` 返回 1409）。
+- 第一次按下：离屏 `-2400,-2400` → `(410,173)`，`activated=true`，微信前台。
+- 第二次按下：回到离屏，前台恢复为用户窗口 `1181998`，`foreground_restored=true`。
+- 日志：`%LOCALAPPDATA%\cli-anything-wechat\hotkey.log` 记录 `onscreen`/`offscreen` 两次 action。
+
+### 真实发送三件套
+
+- 文本：`local_id=131`，`kind=text`，后台路径；357 次前台采样微信 0 次。
+- 图片：`local_id=132`，`kind=image`，`verified=true`，`foreground_restored=true`。
+- 文件：`local_id=133`，`kind=file`、`file_ext=txt`，`verified=true`，`foreground_restored=true`。
+- 发送后 `app toggle` 将窗口收回 `-3000,-3000`，前台恢复为用户窗口 `1181998`。
+
+### 隐藏文件对话框附件
+
+- 图片：`local_id=134`，`kind=image`，`hidden_dialog=true`，`verified=true`。
+- 文件：`local_id=135`，`kind=file`、`file_ext=txt`，`hidden_dialog=true`，`verified=true`。
+- 主窗口物理位置保持 `(2580,20,1229×806)`，在所有显示器右侧外，未回到桌面。
+- 修复 Per-Monitor DPI 感知后，`GetWindowRect` 与 `GetSystemMetrics` 统一为物理像素。
+
+### 输入框防误发
+
+- 附件前检查输入框为空；附件后、按 Enter 前再次读取 UIA/OCR。
+- 实测向 `'K` 输入框注入 `jix` 后执行默认 `send file`：exit 1
+  `send_failed`（already contains content），数据库 total 不变，未按 Enter。
+- 测试后清空输入框；窗口仍保持 `(2580,20)` 离屏。
+- 成功附件结果新增 `attachment_only=true`、`text_check=empty`。
 
 ## Part 2: Test Results
 

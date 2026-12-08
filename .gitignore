@@ -1,0 +1,73 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+bin/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller / Packaging binaries & large installer assets
+*.manifest
+*.spec
+*.exe
+*.zip
+*.msi
+*.7z
+*.rar
+
+# User specific runtime & sensitive configuration
+wechat_config_dev.json
+wechat_config.json
+wechat_convo_map.json
+knowledge_base/
+*.pid
+*.log
+*.tmp
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# IDE & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Local notes & documentation
+口述文案*.md
+
+# Local virtualenv & harness build artifacts
+.venv/
+agent-harness/**/__pycache__/
+agent-harness/**/*.egg-info/
+agent-harness/.pytest_cache/
+agent-harness/**/.pytest_cache/
+wechat_cli.lock
+_probe/
+
+# Local exports may contain real chat attachments and screenshots
+exports/
